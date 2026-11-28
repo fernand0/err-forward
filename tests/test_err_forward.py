@@ -308,7 +308,7 @@ class TestErrForward(unittest.TestCase):
             command_post = self.plugin.sc.publishPost.call_args.args[0]
             command_payload = json.loads(command_post)
             self.assertEqual(command_payload['reply_to'], '@requester:test.org')
-            self.assertEqual(command_payload['exec_as'], 'remote_guest@forwarder')
+            self.assertEqual(command_payload['exec_as'], 'guest')
             self.plugin.sc.publishPost.reset_mock()
             self.plugin.sc.getPosts.return_value = [{
                 'ts': 'command-1',
@@ -328,7 +328,7 @@ class TestErrForward(unittest.TestCase):
             self.assertEqual(reply_payload['reply_to'], '@requester:test.org')
             self.assertEqual(reply_payload['args'], 'reply for hello world')
 
-    def test_manage_command_uses_proxy_for_missing_sender_without_admin_fallback(self):
+    def test_manage_command_uses_empty_sender_without_admin_fallback(self):
         received_senders = []
 
         def command(mess, args):
@@ -337,8 +337,6 @@ class TestErrForward(unittest.TestCase):
 
         self.bot.all_commands['status'] = command
         self.plugin.log.warning = MagicMock()
-        proxy = self.bot.build_identifier('remote_guest@forwarder')
-        self.bot.build_identifier = MagicMock(return_value=proxy)
 
         self.plugin.manageCommand(
             'test-channel',
@@ -351,7 +349,7 @@ class TestErrForward(unittest.TestCase):
             {'ts': 'command-without-sender'},
         )
 
-        self.assertEqual(received_senders, [proxy])
+        self.assertEqual(received_senders, [None])
         self.plugin.sc.deletePostId.assert_called_once_with('command-without-sender')
         self.assertTrue(any(
             'security_event=' in call.args[0]
@@ -359,16 +357,17 @@ class TestErrForward(unittest.TestCase):
             for call in self.plugin.log.warning.call_args_list
         ))
 
-    def test_manage_command_uses_proxy_for_foreign_backend_sender(self):
+    def test_manage_command_uses_empty_sender_for_foreign_backend_sender(self):
         received_senders = []
-        proxy = self.bot.build_identifier('remote_guest@forwarder')
 
         def command(mess, args):
             received_senders.append(mess.frm)
             return None
 
         self.bot.all_commands['status'] = command
-        self.bot.build_identifier = MagicMock(side_effect=[ValueError('foreign backend id'), proxy])
+        self.bot.build_identifier = MagicMock(
+            side_effect=ValueError('foreign backend id')
+        )
 
         self.plugin.manageCommand(
             'test-channel',
@@ -381,7 +380,7 @@ class TestErrForward(unittest.TestCase):
             {'ts': 'command-with-foreign-sender'},
         )
 
-        self.assertEqual(received_senders, [proxy])
+        self.assertEqual(received_senders, [None])
         self.plugin.sc.deletePostId.assert_called_once_with('command-with-foreign-sender')
 
     def test_chained_forward_execution(self):
@@ -512,7 +511,7 @@ class TestErrForward(unittest.TestCase):
         self.assertEqual(forwarded['userName'], 'testuser')
         self.assertEqual(forwarded['userHost'], 'testhost')
         self.assertEqual(forwarded['reply_to'], '@alice:test.org')
-        self.assertEqual(forwarded['exec_as'], 'remote_guest@forwarder')
+        self.assertEqual(forwarded['exec_as'], 'guest')
 
         # Broadcast with *
         self.plugin.sc.getBots.return_value = ['2026-11-13 [!] 127.0.0.1 bot1']

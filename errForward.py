@@ -575,7 +575,7 @@ class ErrForward(BotPlugin):
                         args=msg.get('args', ''),
                     )
                     payload['reply_to'] = reply_to
-                    payload['exec_as'] = self._get_proxy_identity()
+                    payload['exec_as'] = 'guest'
                     msg_j = self._prepare_peer_message(payload)
                     self.sc.publishPost(msg_j, '', chan)
                 except Exception as e:
@@ -606,7 +606,7 @@ class ErrForward(BotPlugin):
             self.log.info(f"{cmd_name} it's for me")
             reply_to = msg_e.get('reply_to') or msg_e.get('frm') or ''
             if msg_e.get('exec_as'):
-                sender = self._build_proxy_identifier()
+                sender = None
             else:
                 sender_str = msg_e.get('frm')
                 try:
@@ -624,22 +624,8 @@ class ErrForward(BotPlugin):
                     reason='missing_or_invalid_sender',
                     command=cmd_name,
                     post_id=msg.get(self.id_post) if isinstance(msg, dict) else None,
-                    proxy=self._get_proxy_identity(),
+                    execution_identity='none',
                 )
-                sender = self._build_proxy_identifier()
-                if sender is None:
-                    self._log_security_event(
-                        'command_rejected',
-                        reason='proxy_identity_unavailable',
-                        command=cmd_name,
-                        post_id=msg.get(self.id_post) if isinstance(msg, dict) else None,
-                    )
-                    try:
-                        if isinstance(msg, dict) and self.id_post in msg:
-                            self.sc.deletePostId(msg[self.id_post])
-                    except Exception as e:
-                        self.log.error(f"Failed to delete rejected command post: {e}")
-                    return None
 
             try:
                 if isinstance(msg, dict) and self.id_post in msg:
@@ -851,20 +837,6 @@ class ErrForward(BotPlugin):
         record = {'event': event, **fields}
         self.log.warning(f"security_event={json.dumps(record, sort_keys=True)}")
 
-    def _get_proxy_identity(self):
-        return (
-            self.config.get('proxy_identity')
-            if self.config and self.config.get('proxy_identity')
-            else 'remote_guest@forwarder'
-        )
-
-    def _build_proxy_identifier(self):
-        try:
-            return self._bot.build_identifier(self._get_proxy_identity())
-        except Exception:
-            return None
-
-
     def manage_posts(self):
         self.log.info("Start manage posts")
 
@@ -975,7 +947,7 @@ class ErrForward(BotPlugin):
                         args=new_args,
                     )
                     payload['reply_to'] = reply_to
-                    payload['exec_as'] = self._get_proxy_identity()
+                    payload['exec_as'] = 'guest'
                     msg_e = self._prepare_peer_message(payload)
                     try:
                         self.sc.publishPost(msg_e, '', chan)
