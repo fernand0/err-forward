@@ -563,12 +563,19 @@ class ErrForward(BotPlugin):
                         continue
 
                     new_cmd = start + cmd
+                    original_mess = msg.get('mess')
+                    reply_to = str(
+                        getattr(original_mess, 'reply_to', None)
+                        or getattr(original_mess, 'frm', '')
+                    )
                     payload = self._build_message(
-                        frm=str(getattr(msg.get('mess'), 'frm', '')),
+                        frm=reply_to,
                         typ='Cmd',
                         cmd=new_cmd,
                         args=msg.get('args', ''),
                     )
+                    payload['reply_to'] = reply_to
+                    payload['exec_as'] = self._get_proxy_identity()
                     msg_j = self._prepare_peer_message(payload)
                     self.sc.publishPost(msg_j, '', chan)
                 except Exception as e:
@@ -597,14 +604,19 @@ class ErrForward(BotPlugin):
 
         if prefix == bot_prefix:
             self.log.info(f"{cmd_name} it's for me")
-            sender_str = msg_e.get('frm')
-            if sender_str and sender_str != '-':
+            reply_to = msg_e.get('reply_to') or msg_e.get('frm') or ''
+            if msg_e.get('exec_as'):
+                sender = self._build_proxy_identifier()
+            else:
+                sender_str = msg_e.get('frm')
                 try:
-                    sender = self._bot.build_identifier(sender_str)
+                    sender = (
+                        self._bot.build_identifier(sender_str)
+                        if sender_str and sender_str != '-'
+                        else None
+                    )
                 except Exception:
                     sender = None
-            else:
-                sender = None
 
             if sender is None:
                 self._log_security_event(
@@ -612,7 +624,7 @@ class ErrForward(BotPlugin):
                     reason='missing_or_invalid_sender',
                     command=cmd_name,
                     post_id=msg.get(self.id_post) if isinstance(msg, dict) else None,
-                    proxy='remote_guest@forwarder',
+                    proxy=self._get_proxy_identity(),
                 )
                 sender = self._build_proxy_identifier()
                 if sender is None:
@@ -681,6 +693,7 @@ class ErrForward(BotPlugin):
                 # Build proper sender identifier and Message object
                 body_text = f"{bot_prefix}{effective_cmd} {new_args}".strip() if new_args else f"{bot_prefix}{effective_cmd}"
                 new_msg = Message(frm=sender, body=body_text)
+                new_msg.reply_to = reply_to
 
                 try:
                     try:
@@ -717,10 +730,11 @@ class ErrForward(BotPlugin):
                             typ='Rep',
                             usr=msg_e.get('userName', ''),
                             host=msg_e.get('userHost', ''),
-                            frm=msg_e.get('frm', ''),
+                            frm=reply_to,
                             cmd=effective_cmd,
                             args=chunk,
                         )
+                        reply_payload['reply_to'] = reply_to
                         reply_msg = self._sign_envelope(reply_payload)
                         self.sc.publishPost(reply_msg, '', publish_chan)
                 except Exception as e:
@@ -763,7 +777,7 @@ class ErrForward(BotPlugin):
                 raw_args = msg_e.get('args', '')
                 replies = urllib.parse.unquote(raw_args) if raw_args else ""
 
-                frm = msg_e.get('frm')
+                frm = msg_e.get('reply_to') or msg_e.get('frm')
                 # Determine the requested recipient without administrator fallback.
                 msg_to = None
                 if frm and frm != '-':
@@ -837,9 +851,16 @@ class ErrForward(BotPlugin):
         record = {'event': event, **fields}
         self.log.warning(f"security_event={json.dumps(record, sort_keys=True)}")
 
+    def _get_proxy_identity(self):
+        return (
+            self.config.get('proxy_identity')
+            if self.config and self.config.get('proxy_identity')
+            else 'remote_guest@forwarder'
+        )
+
     def _build_proxy_identifier(self):
         try:
-            return self._bot.build_identifier('remote_guest@forwarder')
+            return self._bot.build_identifier(self._get_proxy_identity())
         except Exception:
             return None
 
@@ -943,12 +964,18 @@ class ErrForward(BotPlugin):
                     self.log.info(f"End forward broadcast for {mess}")
                     result = f"Broadcasted '{new_cmd}' to all bots on channel {chan}."
                 else:
+                    reply_to = str(
+                        getattr(mess, 'reply_to', None)
+                        or getattr(mess, 'frm', '')
+                    )
                     payload = self._build_message(
-                        frm=str(getattr(mess, 'frm', '')),
+                        frm=reply_to,
                         typ='Cmd',
                         cmd=cmd,
                         args=new_args,
                     )
+                    payload['reply_to'] = reply_to
+                    payload['exec_as'] = self._get_proxy_identity()
                     msg_e = self._prepare_peer_message(payload)
                     try:
                         self.sc.publishPost(msg_e, '', chan)

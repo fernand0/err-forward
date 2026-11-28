@@ -306,6 +306,9 @@ class TestErrForward(unittest.TestCase):
 
             self.plugin.forwardCommand(requester, '!echo hello world')
             command_post = self.plugin.sc.publishPost.call_args.args[0]
+            command_payload = json.loads(command_post)
+            self.assertEqual(command_payload['reply_to'], '@requester:test.org')
+            self.assertEqual(command_payload['exec_as'], 'remote_guest@forwarder')
             self.plugin.sc.publishPost.reset_mock()
             self.plugin.sc.getPosts.return_value = [{
                 'ts': 'command-1',
@@ -322,6 +325,7 @@ class TestErrForward(unittest.TestCase):
             self.assertTrue(is_signed)
             self.assertTrue(verified)
             self.assertEqual(reply_payload['typ'], 'Rep')
+            self.assertEqual(reply_payload['reply_to'], '@requester:test.org')
             self.assertEqual(reply_payload['args'], 'reply for hello world')
 
     def test_manage_command_uses_proxy_for_missing_sender_without_admin_fallback(self):
@@ -425,6 +429,27 @@ class TestErrForward(unittest.TestCase):
         # Check underscore escaped properly
         self.assertIn(r'healthy\_and\_running', content)
 
+    def test_manage_reply_preserves_newlines(self):
+        sent_messages = []
+        self.plugin.send = lambda to, text: sent_messages.append((to, text))
+
+        self.plugin.manageReply(
+            'test-channel',
+            {
+                'typ': 'Rep',
+                'cmd': 'status',
+                'userName': 'testuser',
+                'userHost': 'testhost',
+                'frm': '@requester:test.org',
+                'args': urllib.parse.quote('first line\nsecond line'),
+            },
+            {'ts': 'reply-with-newlines'},
+        )
+
+        self.assertEqual(len(sent_messages), 1)
+        self.assertEqual(str(sent_messages[0][0]), '@requester:test.org')
+        self.assertEqual(sent_messages[0][1], 'first line\nsecond line')
+
     def test_manage_reply_rejects_missing_recipient_without_admin_fallback(self):
         sent_messages = []
         self.plugin.send = lambda to, text: sent_messages.append((to, text))
@@ -486,6 +511,8 @@ class TestErrForward(unittest.TestCase):
         forwarded = json.loads(self.plugin.sc.publishPost.call_args.args[0])
         self.assertEqual(forwarded['userName'], 'testuser')
         self.assertEqual(forwarded['userHost'], 'testhost')
+        self.assertEqual(forwarded['reply_to'], '@alice:test.org')
+        self.assertEqual(forwarded['exec_as'], 'remote_guest@forwarder')
 
         # Broadcast with *
         self.plugin.sc.getBots.return_value = ['2026-11-13 [!] 127.0.0.1 bot1']
