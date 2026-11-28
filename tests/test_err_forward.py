@@ -279,6 +279,51 @@ class TestErrForward(unittest.TestCase):
         unquoted_reply = urllib.parse.unquote(reply_data['args'])
         self.assertIn('Hello from @sender:test.org: hello world', unquoted_reply)
 
+    def test_forward_execute_and_receive_signed_reply_with_encoded_args(self):
+        with tempfile.TemporaryDirectory() as directory:
+            key_path = os.path.join(directory, 'bot1_key.pem')
+            self.plugin.config.update({
+                'bot_id': 'bot1',
+                'priv_key_path': key_path,
+            })
+            private_key = self.plugin._load_private_key()
+            public_key = base64.b64encode(
+                private_key.public_key().public_bytes(
+                    encoding=serialization.Encoding.Raw,
+                    format=serialization.PublicFormat.Raw,
+                )
+            ).decode('ascii')
+            self.plugin._load_peer_keys = MagicMock(return_value={'bot1': public_key})
+
+            received_args = []
+
+            def dummy_echo(mess, args):
+                received_args.append(args)
+                return f"reply for {args}"
+
+            self.bot.all_commands['echo'] = dummy_echo
+            requester = Message(frm=self.bot.build_identifier('@requester:test.org'))
+
+            self.plugin.forwardCommand(requester, '!echo hello world')
+            command_post = self.plugin.sc.publishPost.call_args.args[0]
+            self.plugin.sc.publishPost.reset_mock()
+            self.plugin.sc.getPosts.return_value = [{
+                'ts': 'command-1',
+                'text': command_post,
+            }]
+
+            self.plugin.managePosts()
+
+            self.assertEqual(received_args, ['hello world'])
+            reply_post = self.plugin.sc.publishPost.call_args.args[0]
+            reply_payload, verified, is_signed = self.plugin._try_verify_envelope(
+                reply_post
+            )
+            self.assertTrue(is_signed)
+            self.assertTrue(verified)
+            self.assertEqual(reply_payload['typ'], 'Rep')
+            self.assertEqual(reply_payload['args'], 'reply for hello world')
+
     def test_chained_forward_execution(self):
         """
         Test that forwardCommand can be invoked via manageCommand without crashing

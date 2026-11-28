@@ -200,14 +200,6 @@ class ErrForward(BotPlugin):
                 # Normalize userHost if present
                 if payload.get('userHost'):
                     payload['userHost'] = self._normalize_user_host(payload['userHost'])
-                # Normalize args: unquote and strip Slack link markup, optionally keeping protocol
-                if isinstance(payload.get('args'), str):
-                    # First, URL-decode any percent-encoding
-                    args_val = urllib.parse.unquote(payload['args'])
-                    # Use helper to strip Slack markup while preserving protocol if present
-                    if args_val:
-                        args_val = self._normalize_user_host(args_val, keep_protocol=True)
-                        payload['args'] = args_val
 
                 signed_message = payload
                 if payload and sig_b64 and sender:
@@ -227,6 +219,15 @@ class ErrForward(BotPlugin):
                         try:
                             public_key.verify(signature, payload_json)
                             verified = True
+                            # Decode and normalize args only after verification so
+                            # the signed wire representation remains unchanged.
+                            if isinstance(payload.get('args'), str):
+                                args_val = urllib.parse.unquote(payload['args'])
+                                if args_val:
+                                    payload['args'] = self._normalize_user_host(
+                                        args_val,
+                                        keep_protocol=True,
+                                    )
                         except Exception as verify_err:
                             self.log.debug(f"Signature verification failed: "
                                            f"{type(verify_err).__name__}: {verify_err} "
