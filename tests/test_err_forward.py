@@ -324,10 +324,17 @@ class TestErrForward(unittest.TestCase):
             self.assertEqual(reply_payload['typ'], 'Rep')
             self.assertEqual(reply_payload['args'], 'reply for hello world')
 
-    def test_manage_command_rejects_missing_sender_without_admin_fallback(self):
-        command = MagicMock(return_value='should not run')
+    def test_manage_command_uses_proxy_for_missing_sender_without_admin_fallback(self):
+        received_senders = []
+
+        def command(mess, args):
+            received_senders.append(mess.frm)
+            return None
+
         self.bot.all_commands['status'] = command
         self.plugin.log.warning = MagicMock()
+        proxy = self.bot.build_identifier('remote_guest@forwarder')
+        self.bot.build_identifier = MagicMock(return_value=proxy)
 
         self.plugin.manageCommand(
             'test-channel',
@@ -340,14 +347,38 @@ class TestErrForward(unittest.TestCase):
             {'ts': 'command-without-sender'},
         )
 
-        command.assert_not_called()
-        self.plugin.sc.publishPost.assert_not_called()
+        self.assertEqual(received_senders, [proxy])
         self.plugin.sc.deletePostId.assert_called_once_with('command-without-sender')
         self.assertTrue(any(
             'security_event=' in call.args[0]
-            and 'command_rejected' in call.args[0]
+            and 'command_sender_substituted' in call.args[0]
             for call in self.plugin.log.warning.call_args_list
         ))
+
+    def test_manage_command_uses_proxy_for_foreign_backend_sender(self):
+        received_senders = []
+        proxy = self.bot.build_identifier('remote_guest@forwarder')
+
+        def command(mess, args):
+            received_senders.append(mess.frm)
+            return None
+
+        self.bot.all_commands['status'] = command
+        self.bot.build_identifier = MagicMock(side_effect=[ValueError('foreign backend id'), proxy])
+
+        self.plugin.manageCommand(
+            'test-channel',
+            {
+                'typ': 'Cmd',
+                'cmd': '!status',
+                'args': '',
+                'frm': '14775004',
+            },
+            {'ts': 'command-with-foreign-sender'},
+        )
+
+        self.assertEqual(received_senders, [proxy])
+        self.plugin.sc.deletePostId.assert_called_once_with('command-with-foreign-sender')
 
     def test_chained_forward_execution(self):
         """

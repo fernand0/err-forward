@@ -608,17 +608,26 @@ class ErrForward(BotPlugin):
 
             if sender is None:
                 self._log_security_event(
-                    'command_rejected',
+                    'command_sender_substituted',
                     reason='missing_or_invalid_sender',
                     command=cmd_name,
                     post_id=msg.get(self.id_post) if isinstance(msg, dict) else None,
+                    proxy='remote_guest@forwarder',
                 )
-                try:
-                    if isinstance(msg, dict) and self.id_post in msg:
-                        self.sc.deletePostId(msg[self.id_post])
-                except Exception as e:
-                    self.log.error(f"Failed to delete rejected command post: {e}")
-                return None
+                sender = self._build_proxy_identifier()
+                if sender is None:
+                    self._log_security_event(
+                        'command_rejected',
+                        reason='proxy_identity_unavailable',
+                        command=cmd_name,
+                        post_id=msg.get(self.id_post) if isinstance(msg, dict) else None,
+                    )
+                    try:
+                        if isinstance(msg, dict) and self.id_post in msg:
+                            self.sc.deletePostId(msg[self.id_post])
+                    except Exception as e:
+                        self.log.error(f"Failed to delete rejected command post: {e}")
+                    return None
 
             try:
                 if isinstance(msg, dict) and self.id_post in msg:
@@ -827,6 +836,12 @@ class ErrForward(BotPlugin):
     def _log_security_event(self, event, **fields):
         record = {'event': event, **fields}
         self.log.warning(f"security_event={json.dumps(record, sort_keys=True)}")
+
+    def _build_proxy_identifier(self):
+        try:
+            return self._bot.build_identifier('remote_guest@forwarder')
+        except Exception:
+            return None
 
 
     def manage_posts(self):
