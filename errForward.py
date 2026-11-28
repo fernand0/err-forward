@@ -597,6 +597,29 @@ class ErrForward(BotPlugin):
 
         if prefix == bot_prefix:
             self.log.info(f"{cmd_name} it's for me")
+            sender_str = msg_e.get('frm')
+            if sender_str and sender_str != '-':
+                try:
+                    sender = self._bot.build_identifier(sender_str)
+                except Exception:
+                    sender = None
+            else:
+                sender = None
+
+            if sender is None:
+                self._log_security_event(
+                    'command_rejected',
+                    reason='missing_or_invalid_sender',
+                    command=cmd_name,
+                    post_id=msg.get(self.id_post) if isinstance(msg, dict) else None,
+                )
+                try:
+                    if isinstance(msg, dict) and self.id_post in msg:
+                        self.sc.deletePostId(msg[self.id_post])
+                except Exception as e:
+                    self.log.error(f"Failed to delete rejected command post: {e}")
+                return None
+
             try:
                 if isinstance(msg, dict) and self.id_post in msg:
                     self.sc.deletePostId(msg[self.id_post])
@@ -647,17 +670,6 @@ class ErrForward(BotPlugin):
                         parsed_args = new_args.split() if new_args else []
 
                 # Build proper sender identifier and Message object
-                sender_str = msg_e.get('frm')
-                if sender_str and sender_str != '-':
-                    try:
-                        sender = self._bot.build_identifier(sender_str)
-                    except Exception:
-                        sender = None
-                elif getattr(self._bot.bot_config, 'BOT_ADMINS', None):
-                    sender = self._bot.build_identifier(self._bot.bot_config.BOT_ADMINS[0])
-                else:
-                    sender = None
-
                 body_text = f"{bot_prefix}{effective_cmd} {new_args}".strip() if new_args else f"{bot_prefix}{effective_cmd}"
                 new_msg = Message(frm=sender, body=body_text)
 
@@ -739,37 +751,35 @@ class ErrForward(BotPlugin):
             # Versions using bot_id addressed replies as <bot_id>@err-forward.
             if is_current_target or is_legacy_target:
                 self.log.info(f"It's for me ({self.user_name}@{self.user_host})")
-                try:
-                    if isinstance(msg, dict) and self.id_post in msg:
-                        self.sc.deletePostId(msg[self.id_post])
-                except Exception as e:
-                    self.log.error(f"Failed to delete reply post: {e}")
-
                 raw_args = msg_e.get('args', '')
                 replies = urllib.parse.unquote(raw_args) if raw_args else ""
 
                 frm = msg_e.get('frm')
-                # Determine recipient identifier, with fallback to admin if needed
+                # Determine the requested recipient without administrator fallback.
                 msg_to = None
                 if frm and frm != '-':
                     try:
                         msg_to = self._bot.build_identifier(frm)
                     except Exception:
                         msg_to = None
+
                 if not msg_to:
-                    admins = getattr(self._bot.bot_config, 'BOT_ADMINS', None)
-                    if admins:
-                        try:
-                            msg_to = self._bot.build_identifier(admins[0])
-                        except Exception:
-                            msg_to = None
+                    self._log_security_event(
+                        'reply_rejected',
+                        reason='missing_or_invalid_recipient',
+                        post_id=msg.get(self.id_post) if isinstance(msg, dict) else None,
+                        target=target_name,
+                    )
+
+                try:
+                    if isinstance(msg, dict) and self.id_post in msg:
+                        self.sc.deletePostId(msg[self.id_post])
+                except Exception as e:
+                    self.log.error(f"Failed to delete reply post: {e}")
 
                 # Safe markdown escaping without Python 3.12 syntax warning
                 replies = replies.replace('_', r'\_')
 
-                if not msg_to:
-                    # fallback to raw frm string if identifier missing
-                    msg_to = frm
                 if msg_to and replies:
                     self.send(msg_to, replies)
                 else:
@@ -813,6 +823,10 @@ class ErrForward(BotPlugin):
             user_part, host_part = result.split('::', 1)
             result = f"{user_part}::{self._normalize_user_host(host_part)}"
         return result
+
+    def _log_security_event(self, event, **fields):
+        record = {'event': event, **fields}
+        self.log.warning(f"security_event={json.dumps(record, sort_keys=True)}")
 
 
     def manage_posts(self):

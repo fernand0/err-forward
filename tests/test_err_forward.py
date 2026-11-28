@@ -324,6 +324,31 @@ class TestErrForward(unittest.TestCase):
             self.assertEqual(reply_payload['typ'], 'Rep')
             self.assertEqual(reply_payload['args'], 'reply for hello world')
 
+    def test_manage_command_rejects_missing_sender_without_admin_fallback(self):
+        command = MagicMock(return_value='should not run')
+        self.bot.all_commands['status'] = command
+        self.plugin.log.warning = MagicMock()
+
+        self.plugin.manageCommand(
+            'test-channel',
+            {
+                'typ': 'Cmd',
+                'cmd': '!status',
+                'args': '',
+                'frm': '',
+            },
+            {'ts': 'command-without-sender'},
+        )
+
+        command.assert_not_called()
+        self.plugin.sc.publishPost.assert_not_called()
+        self.plugin.sc.deletePostId.assert_called_once_with('command-without-sender')
+        self.assertTrue(any(
+            'security_event=' in call.args[0]
+            and 'command_rejected' in call.args[0]
+            for call in self.plugin.log.warning.call_args_list
+        ))
+
     def test_chained_forward_execution(self):
         """
         Test that forwardCommand can be invoked via manageCommand without crashing
@@ -368,6 +393,32 @@ class TestErrForward(unittest.TestCase):
         self.assertEqual(str(dest), '@requester:test.org')
         # Check underscore escaped properly
         self.assertIn(r'healthy\_and\_running', content)
+
+    def test_manage_reply_rejects_missing_recipient_without_admin_fallback(self):
+        sent_messages = []
+        self.plugin.send = lambda to, text: sent_messages.append((to, text))
+        self.plugin.log.warning = MagicMock()
+
+        self.plugin.manageReply(
+            'test-channel',
+            {
+                'typ': 'Rep',
+                'cmd': 'status',
+                'userName': 'testuser',
+                'userHost': 'testhost',
+                'frm': '',
+                'args': 'Reply',
+            },
+            {'ts': 'reply-without-recipient'},
+        )
+
+        self.assertEqual(sent_messages, [])
+        self.plugin.sc.deletePostId.assert_called_once_with('reply-without-recipient')
+        self.assertTrue(any(
+            'security_event=' in call.args[0]
+            and 'reply_rejected' in call.args[0]
+            for call in self.plugin.log.warning.call_args_list
+        ))
 
     def test_manage_reply_accepts_legacy_bot_id_target(self):
         sent_messages = []
