@@ -219,15 +219,6 @@ class ErrForward(BotPlugin):
                         try:
                             public_key.verify(signature, payload_json)
                             verified = True
-                            # Decode and normalize args only after verification so
-                            # the signed wire representation remains unchanged.
-                            if isinstance(payload.get('args'), str):
-                                args_val = urllib.parse.unquote(payload['args'])
-                                if args_val:
-                                    payload['args'] = self._normalize_user_host(
-                                        args_val,
-                                        keep_protocol=True,
-                                    )
                         except Exception as verify_err:
                             self.log.debug(f"Signature verification failed: "
                                            f"{type(verify_err).__name__}: {verify_err} "

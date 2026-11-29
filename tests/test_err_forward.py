@@ -326,7 +326,7 @@ class TestErrForward(unittest.TestCase):
             self.assertTrue(verified)
             self.assertEqual(reply_payload['typ'], 'Rep')
             self.assertEqual(reply_payload['reply_to'], '@requester:test.org')
-            self.assertEqual(reply_payload['args'], 'reply for hello world')
+            self.assertEqual(reply_payload['args'], 'reply%20for%20hello%20world')
 
     def test_manage_command_uses_empty_sender_without_admin_fallback(self):
         received_senders = []
