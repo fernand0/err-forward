@@ -455,25 +455,34 @@ class ErrForward(BotPlugin):
     def _get_forward_proxy_value(self):
         """Return the configured or derived identity for forwarded commands."""
         configured = self.config.get('forward_proxy_identity') if self.config else None
+        original = configured
         if isinstance(configured, dict):
-            configured = configured.get(self.config.get('module'))
-        if configured:
-            return str(configured)
+            original = configured.get(self.config.get('module'))
 
-        admins = getattr(getattr(self._bot, 'bot_config', None), 'BOT_ADMINS', ())
-        if not admins:
-            return 'errforward'
+        if original:
+            result = str(original)
+        else:
+            admins = getattr(
+                getattr(self._bot, 'bot_config', None),
+                'BOT_ADMINS',
+                (),
+            )
+            original = str(admins[0]) if admins else None
+            result = 'errforward'
+            if original:
+                if '!' in original and '@' in original:
+                    _, user_host = original.split('!', 1)
+                    _, host = user_host.split('@', 1)
+                    result = f'errforward!~errforward@{host}'
+                elif original.isdigit():
+                    result = '9' * len(original)
+                elif original.startswith('@'):
+                    result = '@errforward'
 
-        admin = str(admins[0])
-        if '!' in admin and '@' in admin:
-            _, user_host = admin.split('!', 1)
-            _, host = user_host.split('@', 1)
-            return f'errforward!~errforward@{host}'
-        if admin.isdigit():
-            return '9' * len(admin)
-        if admin.startswith('@'):
-            return '@errforward'
-        return 'errforward'
+        self.log.info(
+            f"Forward proxy identity: original={original!r}, resulting={result!r}"
+        )
+        return result
 
     def _build_forward_proxy(self):
         """Build an ACL-compatible proxy identity without backend parsing."""
