@@ -645,6 +645,61 @@ class ErrForward(BotPlugin):
                 txt_r = ''
                 new_args = args_remaining
 
+                # Run forwarded commands through Errbot's authorization and
+                # command-filter pipeline before parsing or invoking them.
+                body_text = (
+                    f"{bot_prefix}{effective_cmd} {new_args}".strip()
+                    if new_args else f"{bot_prefix}{effective_cmd}"
+                )
+                new_msg = Message(frm=sender, body=body_text)
+                new_msg.reply_to = reply_to
+                process_filters = getattr(
+                    self._bot,
+                    '_process_command_filters',
+                    None,
+                )
+                if not callable(process_filters):
+                    self.log.error(
+                        "Cannot execute forwarded command: Errbot command "
+                        "filter pipeline is unavailable"
+                    )
+                    self._publish_command_denied(chan, msg_e, reply_to, effective_cmd)
+                    return None
+                try:
+                    filtered_msg, filtered_cmd, filtered_args = process_filters(
+                        new_msg,
+                        effective_cmd,
+                        new_args,
+                        dry_run=False,
+                    )
+                except Exception as e:
+                    self.log.error(
+                        f"Forwarded command '{effective_cmd}' blocked by "
+                        f"command-filter error: {e}"
+                    )
+                    self._publish_command_denied(chan, msg_e, reply_to, effective_cmd)
+                    return None
+
+                if filtered_msg is None or not filtered_cmd:
+                    self.log.warning(
+                        f"Forwarded command '{effective_cmd}' blocked by "
+                        f"command filters for sender {sender}"
+                    )
+                    self._publish_command_denied(chan, msg_e, reply_to, effective_cmd)
+                    return None
+
+                new_msg = filtered_msg
+                effective_cmd = filtered_cmd
+                new_args = filtered_args if filtered_args is not None else ""
+                method = list_commands.get(effective_cmd)
+                if method is None:
+                    self.log.warning(
+                        f"Command filter returned unavailable command "
+                        f"'{effective_cmd}'"
+                    )
+                    self._publish_command_denied(chan, msg_e, reply_to, effective_cmd)
+                    return None
+
                 # Parse/split args according to the command's expected split settings
                 split_args_with = getattr(
                     method,
@@ -666,11 +721,6 @@ class ErrForward(BotPlugin):
                     except Exception as e:
                         self.log.warning(f"Error splitting command args with {split_args_with}: {e}")
                         parsed_args = new_args.split() if new_args else []
-
-                # Build proper sender identifier and Message object
-                body_text = f"{bot_prefix}{effective_cmd} {new_args}".strip() if new_args else f"{bot_prefix}{effective_cmd}"
-                new_msg = Message(frm=sender, body=body_text)
-                new_msg.reply_to = reply_to
 
                 try:
                     try:
@@ -720,6 +770,26 @@ class ErrForward(BotPlugin):
                 self.log.info(f"Command not available: {effective_cmd}")
         self.log.info("End manage command")
         return None
+
+    def _publish_command_denied(self, chan, msg_e, reply_to, command):
+        """Return a filtered command failure to the original requester."""
+        reply_payload = self._build_message(
+            typ='Rep',
+            usr=msg_e.get('userName', ''),
+            host=msg_e.get('userHost', ''),
+            frm=reply_to,
+            cmd=command,
+            args="Access denied: You are not authorized to run this command.",
+        )
+        reply_payload['reply_to'] = reply_to
+        try:
+            self.sc.publishPost(
+                self._sign_envelope(reply_payload),
+                '',
+                chan or self.sc.getChannel(),
+            )
+        except Exception as e:
+            self.log.error(f"Failed to publish command denial: {e}")
 
     def manage_reply(self, *args):
         if len(args) == 3:
