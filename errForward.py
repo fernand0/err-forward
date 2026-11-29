@@ -382,6 +382,7 @@ class ErrForward(BotPlugin):
             'user_host': '',
             'bot_id': '',
             'priv_key_path': '',
+            'forward_permissions': {},
         }
 
     def check_configuration(self, configuration):
@@ -404,6 +405,32 @@ class ErrForward(BotPlugin):
         if self.config is not None and option in self.config:
             res = self.config[option]
         return res
+
+    def _forward_command_allowed(self, peer_id, command, method):
+        """Check the explicit command policy for a signed forwarding peer."""
+        permissions = self.config.get('forward_permissions', {}) if self.config else {}
+        if not peer_id or not isinstance(permissions, dict):
+            return False
+
+        allowed = permissions.get(peer_id)
+        if isinstance(allowed, str):
+            allowed = [allowed]
+        if not isinstance(allowed, (list, tuple, set)):
+            return False
+
+        command_names = {command}
+        bot_prefix = getattr(self._bot.bot_config, 'BOT_PREFIX', '!')
+        if bot_prefix:
+            command_names.add(f"{bot_prefix}{command}")
+        allowed_names = {str(item) for item in allowed}
+        if '*' not in allowed_names and not command_names.intersection(allowed_names):
+            return False
+
+        # Admin commands require an explicit entry; wildcard permissions do
+        # not implicitly grant administrative access.
+        if getattr(method, '_err_command_admin_only', False):
+            return command_names.intersection(allowed_names) != set()
+        return True
 
     def get_my_ip(self):
         """
@@ -644,6 +671,14 @@ class ErrForward(BotPlugin):
                 method = list_commands[effective_cmd]
                 txt_r = ''
                 new_args = args_remaining
+                peer_id = msg_e.get('sender')
+                if not self._forward_command_allowed(peer_id, effective_cmd, method):
+                    self.log.warning(
+                        f"Forwarded command '{effective_cmd}' denied for peer "
+                        f"'{peer_id or '<unknown>'}'"
+                    )
+                    self._publish_command_denied(chan, msg_e, reply_to, effective_cmd)
+                    return None
 
                 # Run forwarded commands through Errbot's authorization and
                 # command-filter pipeline before parsing or invoking them.

@@ -357,6 +357,41 @@ class TestErrForward(unittest.TestCase):
             for call in self.plugin.log.warning.call_args_list
         ))
 
+    def test_forward_permissions_are_scoped_to_signed_peer(self):
+        self.plugin.config['forward_permissions'] = {
+            'bot1': ['status'],
+            'bot2': ['!health'],
+        }
+        method = MagicMock()
+
+        self.assertTrue(
+            self.plugin._forward_command_allowed('bot1', 'status', method)
+        )
+        self.assertFalse(
+            self.plugin._forward_command_allowed('bot1', 'health', method)
+        )
+        self.assertTrue(
+            self.plugin._forward_command_allowed('bot2', 'health', method)
+        )
+        self.assertFalse(
+            self.plugin._forward_command_allowed('unknown', 'status', method)
+        )
+
+    def test_forward_permissions_require_explicit_admin_command_entry(self):
+        self.plugin.config['forward_permissions'] = {
+            'bot1': ['*'],
+            'bot2': ['admin_status'],
+        }
+        admin_method = MagicMock()
+        admin_method._err_command_admin_only = True
+
+        self.assertFalse(
+            self.plugin._forward_command_allowed('bot1', 'admin_status', admin_method)
+        )
+        self.assertTrue(
+            self.plugin._forward_command_allowed('bot2', 'admin_status', admin_method)
+        )
+
     def test_manage_command_uses_empty_sender_for_foreign_backend_sender(self):
         received_senders = []
 
