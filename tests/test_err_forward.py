@@ -392,6 +392,19 @@ class TestErrForward(unittest.TestCase):
             self.plugin._forward_command_allowed('bot2', 'admin_status', admin_method)
         )
 
+    def test_forward_proxy_identity_can_be_configured(self):
+        self.plugin.config.update({
+            'module': 'moduleIRC',
+            'forward_proxy_identity': {
+                'moduleIRC': 'errforward!~errforward@*',
+            },
+        })
+
+        proxy = self.plugin._build_forward_proxy()
+
+        self.assertEqual(proxy.person, 'errforward!~errforward@*')
+        self.assertEqual(proxy.aclattr, 'errforward!~errforward@*')
+
     def test_manage_command_uses_empty_sender_for_foreign_backend_sender(self):
         received_senders = []
 

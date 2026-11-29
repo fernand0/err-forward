@@ -34,6 +34,20 @@ MODULE_ID_MAP = {
 MAX_MESSAGE_LENGTH = 3800  # Slightly less than 4000 to allow for JSON overhead
 
 
+class _ForwardProxyIdentity:
+    """Backend-neutral identity used for forwarded command ACL evaluation."""
+
+    def __init__(self, value):
+        self.person = value
+        self.aclattr = value
+        self.nick = value
+        self.fullname = value
+        self.client = 'errforward'
+
+    def __str__(self):
+        return self.person
+
+
 class ErrForward(BotPlugin):
     """
     An Err plugin for forwarding instructions
@@ -383,6 +397,7 @@ class ErrForward(BotPlugin):
             'bot_id': '',
             'priv_key_path': '',
             'forward_permissions': {},
+            'forward_proxy_identity': '',
         }
 
     def check_configuration(self, configuration):
@@ -428,9 +443,41 @@ class ErrForward(BotPlugin):
 
         # Admin commands require an explicit entry; wildcard permissions do
         # not implicitly grant administrative access.
-        if getattr(method, '_err_command_admin_only', False):
+        is_admin_command = getattr(
+            method,
+            '_err_command_admin_only',
+            getattr(getattr(method, '__func__', None), '_err_command_admin_only', False),
+        )
+        if is_admin_command:
             return command_names.intersection(allowed_names) != set()
         return True
+
+    def _get_forward_proxy_value(self):
+        """Return the configured or derived identity for forwarded commands."""
+        configured = self.config.get('forward_proxy_identity') if self.config else None
+        if isinstance(configured, dict):
+            configured = configured.get(self.config.get('module'))
+        if configured:
+            return str(configured)
+
+        admins = getattr(getattr(self._bot, 'bot_config', None), 'BOT_ADMINS', ())
+        if not admins:
+            return 'errforward'
+
+        admin = str(admins[0])
+        if '!' in admin and '@' in admin:
+            _, user_host = admin.split('!', 1)
+            _, host = user_host.split('@', 1)
+            return f'errforward!~errforward@{host}'
+        if admin.isdigit():
+            return '9' * len(admin)
+        if admin.startswith('@'):
+            return '@errforward'
+        return 'errforward'
+
+    def _build_forward_proxy(self):
+        """Build an ACL-compatible proxy identity without backend parsing."""
+        return _ForwardProxyIdentity(self._get_forward_proxy_value())
 
     def get_my_ip(self):
         """
@@ -624,7 +671,7 @@ class ErrForward(BotPlugin):
             self.log.info(f"{cmd_name} it's for me")
             reply_to = msg_e.get('reply_to') or msg_e.get('frm') or ''
             if msg_e.get('exec_as'):
-                sender = None
+                sender = self._build_forward_proxy()
             else:
                 sender_str = msg_e.get('frm')
                 try:
