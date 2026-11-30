@@ -448,6 +448,7 @@ class ErrForward(BotPlugin):
             '_err_command_admin_only',
             getattr(getattr(method, '__func__', None), '_err_command_admin_only', False),
         )
+        self.log.debug(f"Command '{command}' is admin: {is_admin_command}")
         if is_admin_command:
             return command_names.intersection(allowed_names) != set()
         return True
@@ -677,7 +678,7 @@ class ErrForward(BotPlugin):
         cmd_name = cmd[len_prefix:]
 
         if prefix == bot_prefix:
-            self.log.info(f"{cmd_name} it's for me")
+            self.log.info(f"Command '{cmd_name}' it's for me")
             reply_to = msg_e.get('reply_to') or msg_e.get('frm') or ''
             if msg_e.get('exec_as'):
                 sender = self._build_forward_proxy()
@@ -709,7 +710,8 @@ class ErrForward(BotPlugin):
 
             list_commands = self._bot.all_commands
 
-            # Determine the effective command and arguments (support longer compound commands)
+            # Determine the effective command and arguments (support longer
+            # compound commands)
             effective_cmd = cmd_name
             raw_args = msg_e.get('args', '')
             unquoted_args = urllib.parse.unquote(raw_args) if (isinstance(raw_args, str) and raw_args) else (raw_args or "")
@@ -763,6 +765,9 @@ class ErrForward(BotPlugin):
                         new_args,
                         dry_run=False,
                     )
+                    self.log.info(f"Filtered msg: {filtered_msg}")
+                    self.log.info(f"Filtered cmd: {filtered_cmd}")
+                    self.log.info(f"Filtered args: {filtered_args}")
                 except Exception as e:
                     self.log.error(
                         f"Forwarded command '{effective_cmd}' blocked by "
