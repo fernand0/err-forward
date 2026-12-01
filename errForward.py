@@ -403,7 +403,8 @@ class ErrForward(BotPlugin):
     def check_configuration(self, configuration):
         if hasattr(super(), 'check_configuration'):
             # Only delegate to super if keys strictly match the template,
-            # allowing optional extra keys without triggering Errbot's strict mismatch error.
+            # allowing optional extra keys without triggering Errbot's strict
+            # mismatch error.
             template = self.get_configuration_template()
             if isinstance(configuration, dict) and set(configuration.keys()) == set(template.keys()):
                 super().check_configuration(configuration)
