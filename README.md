@@ -39,7 +39,7 @@ The plugin reads its configuration from Errbot’s plugin config (YAML/INI). The
 | `bot_id` | (Optional) Stable identifier used in signed messages and key filenames. | `bot1` |
 | `priv_key_path` | (Optional) PEM file containing the bot’s Ed25519 private key. | `/home/errbot/.errbot/bot1_key.pem` |
 | `forward_permissions` | Commands permitted for each trusted signed peer bot. Unknown peers and unlisted commands are denied. | `{'bot1': ['status', 'health']}` |
-| `forward_proxy_identity` | (Optional) Backend-shaped identity used as `frm` for forwarded commands. If omitted, one is derived from the first `BOT_ADMINS` entry. | `errforward!~errforward@*` |
+| `forward_proxy_identity` | (Optional) Backend-shaped identity used as `frm` for forwarded commands. If omitted, one is derived from the receiver bot's own identifier (`bot_identifier`), falling back to `errforward`. | `errforward!~errforward@*` |
 
 All the bots must write and read on the same channel.
 

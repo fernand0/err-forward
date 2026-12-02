@@ -404,6 +404,34 @@ class TestErrForward(unittest.TestCase):
 
         self.assertEqual(proxy.person, 'errforward!~errforward@*')
         self.assertEqual(proxy.aclattr, 'errforward!~errforward@*')
+        self.assertEqual(proxy.email, '')
+
+    def test_forward_proxy_identity_defaults_to_bot_identifier(self):
+        self.bot.bot_config.BOT_ADMINS = ('admin!~admin@secret.host',)
+        cases = [
+            ('mybot!mybot@irc.example.org', 'errforward!~errforward@errforward.alt'),
+            ('123456', '999999'),
+            ('@errbot', '@errforward'),
+            ('Err', 'errforward'),
+        ]
+        for raw_bot_id, expected_proxy in cases:
+            with self.subTest(bot_identifier=raw_bot_id):
+                self.bot.bot_identifier = self.bot.build_identifier(raw_bot_id)
+                proxy = self.plugin._build_forward_proxy()
+
+                self.assertEqual(str(proxy), expected_proxy)
+                self.assertEqual(proxy.person, expected_proxy)
+                self.assertEqual(proxy.aclattr, expected_proxy)
+                self.assertEqual(proxy.email, '')
+
+    def test_forward_proxy_identity_falls_back_when_bot_identifier_missing(self):
+        self.bot.bot_config.BOT_ADMINS = ('admin!~admin@secret.host',)
+        self.bot.bot_identifier = None
+
+        proxy = self.plugin._build_forward_proxy()
+
+        self.assertEqual(str(proxy), 'errforward')
+        self.assertEqual(proxy.aclattr, 'errforward')
 
     def test_manage_command_uses_empty_sender_for_foreign_backend_sender(self):
         received_senders = []

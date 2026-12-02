@@ -42,6 +42,7 @@ class _ForwardProxyIdentity:
         self.aclattr = value
         self.nick = value
         self.fullname = value
+        self.email = ''
         self.client = 'errforward'
 
     def __str__(self):
@@ -464,18 +465,12 @@ class ErrForward(BotPlugin):
         if original:
             result = str(original)
         else:
-            admins = getattr(
-                getattr(self._bot, 'bot_config', None),
-                'BOT_ADMINS',
-                (),
-            )
-            original = str(admins[0]) if admins else None
+            bot_identifier = getattr(self._bot, 'bot_identifier', None)
+            original = str(bot_identifier) if bot_identifier is not None else None
             result = 'errforward'
             if original:
                 if '!' in original and '@' in original:
-                    _, user_host = original.split('!', 1)
-                    _, host = user_host.split('@', 1)
-                    result = f'errforward!~errforward@{host}'
+                    result = 'errforward!~errforward@errforward.alt'
                 elif original.isdigit():
                     result = '9' * len(original)
                 elif original.startswith('@'):
