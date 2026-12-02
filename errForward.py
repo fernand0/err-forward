@@ -6,7 +6,9 @@ import json
 import os
 import pwd
 import socket
+import time
 import urllib.parse
+import uuid
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ed25519
@@ -32,6 +34,10 @@ MODULE_ID_MAP = {
 
 # Maximum message length for platforms like Slack
 MAX_MESSAGE_LENGTH = 3800  # Slightly less than 4000 to allow for JSON overhead
+
+# Default replay-protection windows (seconds)
+DEFAULT_REPLAY_WINDOW_SEC = 300
+DEFAULT_REPLY_REPLAY_WINDOW_SEC = 3600
 
 
 class _ForwardProxyIdentity:
@@ -153,14 +159,15 @@ class ErrForward(BotPlugin):
         self.log.debug(f"Sender active public key: {sender_pub}")  # <--- ADD THIS
 
         bot_id = self._get_bot_id()
-        uptime = int(self._bot.get_uptime()) if hasattr(self._bot, 'get_uptime') else 0
+        now_ts = int(time.time())
         # Ensure payload dict is normalized (userHost) before signing
         if isinstance(payload_dict, dict) and payload_dict.get('userHost'):
             payload_dict['userHost'] = self._normalize_user_host(payload_dict['userHost'])
         message = dict(payload_dict)
         message.update({
             "ver": 1,
-            "ts": uptime,
+            "ts": now_ts,
+            "nonce": uuid.uuid4().hex,
             "sender": bot_id,
         })
         payload_json = json.dumps(message, sort_keys=True).encode('utf-8')
@@ -399,6 +406,8 @@ class ErrForward(BotPlugin):
             'priv_key_path': '',
             'forward_permissions': {},
             'forward_proxy_identity': '',
+            'replay_window_sec': DEFAULT_REPLAY_WINDOW_SEC,
+            'reply_replay_window_sec': DEFAULT_REPLY_REPLAY_WINDOW_SEC,
         }
 
     def check_configuration(self, configuration):
@@ -647,6 +656,7 @@ class ErrForward(BotPlugin):
                     )
                     payload['reply_to'] = reply_to
                     payload['exec_as'] = 'guest'
+                    payload['req_id'] = uuid.uuid4().hex
                     msg_j = self._prepare_peer_message(payload)
                     self.sc.publishPost(msg_j, '', chan)
                 except Exception as e:
@@ -854,6 +864,8 @@ class ErrForward(BotPlugin):
                             args=chunk,
                         )
                         reply_payload['reply_to'] = reply_to
+                        if msg_e.get('req_id'):
+                            reply_payload['req_id'] = msg_e['req_id']
                         reply_msg = self._sign_envelope(reply_payload)
                         self.sc.publishPost(reply_msg, '', publish_chan)
                 except Exception as e:
@@ -874,6 +886,8 @@ class ErrForward(BotPlugin):
             args="Access denied: You are not authorized to run this command.",
         )
         reply_payload['reply_to'] = reply_to
+        if msg_e.get('req_id'):
+            reply_payload['req_id'] = msg_e['req_id']
         try:
             self.sc.publishPost(
                 self._sign_envelope(reply_payload),
@@ -946,6 +960,10 @@ class ErrForward(BotPlugin):
                     self.send(msg_to, replies)
                 else:
                     self.log.warning(f"No recipient found for reply: {replies}")
+
+                req_id = msg_e.get('req_id')
+                if req_id:
+                    self._record_answered_req_id(req_id)
         return None
 
     def _normalize_user_host(self, host: str, keep_protocol: bool = False) -> str:
@@ -989,6 +1007,142 @@ class ErrForward(BotPlugin):
     def _log_security_event(self, event, **fields):
         record = {'event': event, **fields}
         self.log.warning(f"security_event={json.dumps(record, sort_keys=True)}")
+
+    def _get_replay_window(self, msg_type):
+        """Return the freshness window in seconds for the given message type."""
+        if msg_type == 'Rep':
+            key = 'reply_replay_window_sec'
+            default = DEFAULT_REPLY_REPLAY_WINDOW_SEC
+        else:
+            key = 'replay_window_sec'
+            default = DEFAULT_REPLAY_WINDOW_SEC
+
+        configured = self.config.get(key) if self.config else None
+        if (
+            isinstance(configured, (int, float))
+            and not isinstance(configured, bool)
+            and configured > 0
+        ):
+            return float(configured)
+        return float(default)
+
+    def _storage_available(self):
+        return bool(
+            callable(getattr(self, 'is_open_storage', None))
+            and self.is_open_storage()
+        )
+
+    def _load_replay_map(self, attr_name, storage_key, now):
+        data = getattr(self, attr_name, None)
+        if data is None:
+            data = {}
+            if self._storage_available():
+                try:
+                    stored = self.get(storage_key)
+                    if isinstance(stored, dict):
+                        data = dict(stored)
+                except Exception:
+                    data = {}
+            setattr(self, attr_name, data)
+
+        expired_keys = [
+            k for k, exp in data.items()
+            if not isinstance(exp, (int, float)) or exp <= now
+        ]
+        for k in expired_keys:
+            data.pop(k, None)
+        return data
+
+    def _save_replay_map(self, attr_name, storage_key, data):
+        setattr(self, attr_name, data)
+        if self._storage_available():
+            try:
+                self[storage_key] = dict(data)
+            except Exception as e:
+                self.log.debug(f"Failed to persist {storage_key}: {e}")
+
+    def _record_answered_req_id(self, req_id):
+        if not req_id:
+            return
+        now = time.time()
+        answered = self._load_replay_map('_answered_req_ids', 'answered_req_ids', now)
+        answered[str(req_id)] = now + self._get_replay_window('Rep')
+        self._save_replay_map('_answered_req_ids', 'answered_req_ids', answered)
+
+    def _check_replay(self, payload, msg_type):
+        """Validate timestamp freshness and single-use nonce for Cmd/Rep messages."""
+        if not isinstance(payload, dict):
+            return False, 'invalid_payload'
+
+        ts = payload.get('ts')
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+            return False, 'invalid_timestamp'
+
+        now = time.time()
+        window = self._get_replay_window(msg_type)
+        if abs(now - ts) > window:
+            return False, 'stale_timestamp'
+
+        nonce = payload.get('nonce')
+        if not isinstance(nonce, str) or not nonce.strip():
+            return False, 'missing_nonce'
+
+        sender = payload.get('sender') or ''
+        seen = self._load_replay_map('_seen_nonces', 'seen_nonces', now)
+        cache_key = f"{sender}:{nonce}"
+        if cache_key in seen:
+            return False, 'duplicate_nonce'
+
+        seen[cache_key] = now + window
+        self._save_replay_map('_seen_nonces', 'seen_nonces', seen)
+        return True, None
+
+    def _handle_expired_own_command(self, msg_e, msg):
+        """Delete an expired command sent by this bot and notify the requester once."""
+        if isinstance(msg, dict) and self.id_post in msg:
+            try:
+                self.sc.deletePostId(msg[self.id_post])
+            except Exception as e:
+                self.log.error(f"Failed to delete expired command post: {e}")
+
+        now = time.time()
+        sender = msg_e.get('sender') or ''
+        nonce = msg_e.get('nonce') or ''
+        req_id = msg_e.get('req_id')
+
+        answered = self._load_replay_map('_answered_req_ids', 'answered_req_ids', now)
+        already_answered = bool(req_id and str(req_id) in answered)
+
+        seen = self._load_replay_map('_seen_nonces', 'seen_nonces', now)
+        expired_key = f"expired:{sender}:{nonce}" if nonce else None
+        already_notified = bool(expired_key and expired_key in seen)
+
+        if not already_answered and not already_notified:
+            if expired_key:
+                seen[expired_key] = now + self._get_replay_window('Rep')
+                self._save_replay_map('_seen_nonces', 'seen_nonces', seen)
+
+            recipient = msg_e.get('reply_to') or msg_e.get('frm')
+            msg_to = None
+            if recipient and recipient != '-':
+                try:
+                    msg_to = self._bot.build_identifier(recipient)
+                except Exception:
+                    msg_to = None
+
+            if msg_to:
+                cmd = msg_e.get('cmd', '')
+                try:
+                    self.send(msg_to, f"Forwarded command '{cmd}' timed out without a response.")
+                except Exception as e:
+                    self.log.error(f"Failed to send timeout notice: {e}")
+
+        self._log_security_event(
+            'expired_command_cleaned',
+            command=msg_e.get('cmd'),
+            sender=sender,
+            post_id=msg.get(self.id_post) if isinstance(msg, dict) else None,
+        )
 
     def manage_posts(self):
         self.log.info("Start manage posts")
@@ -1046,6 +1200,31 @@ class ErrForward(BotPlugin):
 
             # Determine message type and dispatch
             msg_type = msg_e.get('typ') or msg_e.get('type')
+            if msg_type in ('Cmd', 'Rep'):
+                replay_ok, replay_reason = self._check_replay(msg_e, msg_type)
+                if not replay_ok:
+                    ts = msg_e.get('ts')
+                    is_own_expired_cmd = (
+                        msg_type == 'Cmd'
+                        and replay_reason == 'stale_timestamp'
+                        and msg_e.get('sender') == self._get_bot_id()
+                        and isinstance(ts, (int, float))
+                        and not isinstance(ts, bool)
+                        and (time.time() - ts) > self._get_replay_window('Cmd')
+                    )
+                    if is_own_expired_cmd:
+                        self._handle_expired_own_command(msg_e, msg)
+                    else:
+                        self._log_security_event(
+                            'replay_rejected',
+                            reason=replay_reason,
+                            typ=msg_type,
+                            sender=msg_e.get('sender'),
+                            command=msg_e.get('cmd'),
+                            post_id=msg.get(self.id_post) if isinstance(msg, dict) else None,
+                        )
+                    continue
+
             if msg_type == 'Cmd':
                 try:
                     self.manage_command(msg_e, msg)
@@ -1101,6 +1280,7 @@ class ErrForward(BotPlugin):
                     )
                     payload['reply_to'] = reply_to
                     payload['exec_as'] = 'guest'
+                    payload['req_id'] = uuid.uuid4().hex
                     msg_e = self._prepare_peer_message(payload)
                     try:
                         self.sc.publishPost(msg_e, '', chan)

@@ -633,6 +633,253 @@ class TestErrForward(unittest.TestCase):
 
         self.plugin.manage_command.assert_not_called()
 
+    def _configure_signing_peer(self, directory, own_id='bot1', peer_keys=None):
+        key_path = os.path.join(directory, f'{own_id}_key.pem')
+        self.plugin.config.update({
+            'bot_id': own_id,
+            'priv_key_path': key_path,
+        })
+        private_key = self.plugin._load_private_key()
+        public_key = base64.b64encode(
+            private_key.public_key().public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw,
+            )
+        ).decode('ascii')
+        keys = {own_id: public_key}
+        if peer_keys:
+            keys.update(peer_keys)
+        self.plugin._load_peer_keys = MagicMock(return_value=keys)
+        return private_key
+
+    def _sign_with_custom_fields(self, private_key, payload):
+        message = dict(payload)
+        encoded = json.dumps(message, sort_keys=True).encode('utf-8')
+        message['sig'] = base64.b64encode(private_key.sign(encoded)).decode('ascii')
+        return json.dumps(message)
+
+    def test_sign_envelope_includes_unix_ts_and_unique_nonces(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self._configure_signing_peer(directory, own_id='bot1')
+            with patch('errForward.time.time', return_value=1700000123.9):
+                first = json.loads(self.plugin._sign_envelope({'typ': 'Cmd', 'cmd': '!status'}))
+                second = json.loads(self.plugin._sign_envelope({'typ': 'Cmd', 'cmd': '!status'}))
+
+            self.assertEqual(first['ts'], 1700000123)
+            self.assertTrue(first.get('nonce'))
+            self.assertTrue(second.get('nonce'))
+            self.assertNotEqual(first['nonce'], second['nonce'])
+
+    def test_manage_posts_rejects_replayed_command_nonce(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self._configure_signing_peer(directory, own_id='bot1')
+            self.plugin.manage_command = MagicMock()
+            self.plugin.log.warning = MagicMock()
+
+            signed_cmd = self.plugin._sign_envelope({
+                'typ': 'Cmd',
+                'cmd': '!status',
+                'args': '',
+                'frm': '@alice:test.org',
+            })
+            self.plugin.sc.getPosts.return_value = [
+                {'ts': '100.1', 'text': signed_cmd},
+                {'ts': '100.2', 'text': signed_cmd},
+            ]
+
+            self.plugin.managePosts()
+
+            self.assertEqual(self.plugin.manage_command.call_count, 1)
+            self.assertTrue(any(
+                'replay_rejected' in call.args[0] and 'duplicate_nonce' in call.args[0]
+                for call in self.plugin.log.warning.call_args_list
+            ))
+
+    def test_manage_posts_drops_stale_peer_command_without_deleting_peer_post(self):
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        peer_priv = ed25519.Ed25519PrivateKey.generate()
+        peer_pub = base64.b64encode(
+            peer_priv.public_key().public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw,
+            )
+        ).decode('ascii')
+
+        with tempfile.TemporaryDirectory() as directory:
+            self._configure_signing_peer(directory, own_id='bot1', peer_keys={'bot2': peer_pub})
+            self.plugin.manage_command = MagicMock()
+            self.plugin.log.warning = MagicMock()
+
+            stale_cmd = self._sign_with_custom_fields(peer_priv, {
+                'ver': 1,
+                'ts': 1000,
+                'nonce': 'peer-nonce-1',
+                'sender': 'bot2',
+                'typ': 'Cmd',
+                'cmd': '!status',
+                'args': '',
+            })
+            self.plugin.sc.getPosts.return_value = [{'ts': '200.1', 'text': stale_cmd}]
+
+            with patch('errForward.time.time', return_value=1400):
+                self.plugin.managePosts()
+
+            self.plugin.manage_command.assert_not_called()
+            self.plugin.sc.deletePostId.assert_not_called()
+            self.assertTrue(any(
+                'replay_rejected' in call.args[0] and 'stale_timestamp' in call.args[0]
+                for call in self.plugin.log.warning.call_args_list
+            ))
+
+    def test_manage_posts_allows_delayed_reply_within_reply_window_and_rejects_expired(self):
+        with tempfile.TemporaryDirectory() as directory:
+            priv = self._configure_signing_peer(directory, own_id='bot1')
+            self.plugin.manage_reply = MagicMock()
+
+            delayed_rep = self._sign_with_custom_fields(priv, {
+                'ver': 1,
+                'ts': 10000,
+                'nonce': 'rep-nonce-1',
+                'sender': 'bot1',
+                'typ': 'Rep',
+                'cmd': 'status',
+                'args': 'ok',
+                'frm': '@alice:test.org',
+            })
+            expired_rep = self._sign_with_custom_fields(priv, {
+                'ver': 1,
+                'ts': 5000,
+                'nonce': 'rep-nonce-2',
+                'sender': 'bot1',
+                'typ': 'Rep',
+                'cmd': 'status',
+                'args': 'old',
+                'frm': '@alice:test.org',
+            })
+            # At t=10900: delayed_rep is 900s old (>300s Cmd window, <3600s Rep window);
+            # expired_rep is 5900s old (>3600s Rep window).
+            self.plugin.sc.getPosts.return_value = [
+                {'ts': '300.1', 'text': delayed_rep},
+                {'ts': '300.2', 'text': delayed_rep},
+                {'ts': '300.3', 'text': expired_rep},
+            ]
+
+            with patch('errForward.time.time', return_value=10900):
+                self.plugin.managePosts()
+
+            self.assertEqual(self.plugin.manage_reply.call_count, 1)
+            self.assertEqual(self.plugin.manage_reply.call_args.args[0]['nonce'], 'rep-nonce-1')
+
+    def test_manage_posts_cleans_up_expired_own_command_and_notifies_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            priv = self._configure_signing_peer(directory, own_id='bot1')
+            sent_messages = []
+            self.plugin.send = lambda to, text: sent_messages.append((str(to), text))
+            self.plugin.manage_command = MagicMock()
+
+            expired_own_cmd = self._sign_with_custom_fields(priv, {
+                'ver': 1,
+                'ts': 1000,
+                'nonce': 'own-nonce-1',
+                'req_id': 'req-1',
+                'sender': 'bot1',
+                'typ': 'Cmd',
+                'cmd': '!status',
+                'args': '',
+                'reply_to': '@alice:test.org',
+                'frm': '@alice:test.org',
+            })
+            self.plugin.sc.getPosts.return_value = [{'ts': '400.1', 'text': expired_own_cmd}]
+
+            with patch('errForward.time.time', return_value=1400):
+                self.plugin.managePosts()
+                self.plugin.managePosts()
+
+            self.plugin.manage_command.assert_not_called()
+            self.assertEqual(self.plugin.sc.deletePostId.call_count, 2)
+            self.plugin.sc.deletePostId.assert_called_with('400.1')
+            self.assertEqual(len(sent_messages), 1)
+            self.assertEqual(sent_messages[0][0], '@alice:test.org')
+            self.assertIn('timed out', sent_messages[0][1])
+
+    def test_manage_posts_skips_timeout_notice_when_reply_already_received(self):
+        with tempfile.TemporaryDirectory() as directory:
+            priv = self._configure_signing_peer(directory, own_id='bot1')
+            sent_messages = []
+            self.plugin.send = lambda to, text: sent_messages.append((str(to), text))
+
+            reply_post = self._sign_with_custom_fields(priv, {
+                'ver': 1,
+                'ts': 1350,
+                'nonce': 'rep-nonce-answered',
+                'req_id': 'req-answered',
+                'sender': 'bot1',
+                'typ': 'Rep',
+                'userName': self.plugin.user_name,
+                'userHost': self.plugin.user_host,
+                'reply_to': '@alice:test.org',
+                'frm': '@alice:test.org',
+                'cmd': 'status',
+                'args': 'healthy',
+            })
+            expired_own_cmd = self._sign_with_custom_fields(priv, {
+                'ver': 1,
+                'ts': 1000,
+                'nonce': 'own-nonce-answered',
+                'req_id': 'req-answered',
+                'sender': 'bot1',
+                'typ': 'Cmd',
+                'cmd': '!status',
+                'args': '',
+                'reply_to': '@alice:test.org',
+                'frm': '@alice:test.org',
+            })
+            self.plugin.sc.getPosts.return_value = [
+                {'ts': '500.1', 'text': reply_post},
+                {'ts': '500.2', 'text': expired_own_cmd},
+            ]
+
+            with patch('errForward.time.time', return_value=1400):
+                self.plugin.managePosts()
+
+            # Only the actual reply is sent, no duplicate timeout notice
+            self.assertEqual(sent_messages, [('@alice:test.org', 'healthy')])
+            self.assertEqual(
+                [call.args[0] for call in self.plugin.sc.deletePostId.call_args_list],
+                ['500.1', '500.2'],
+            )
+
+    def test_manage_posts_accepts_old_key_announce(self):
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        peer_priv = ed25519.Ed25519PrivateKey.generate()
+        peer_pub = base64.b64encode(
+            peer_priv.public_key().public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw,
+            )
+        ).decode('ascii')
+
+        with tempfile.TemporaryDirectory() as directory:
+            self._configure_signing_peer(directory, own_id='bot1')
+            saved_keys = {}
+            self.plugin._load_peer_keys = MagicMock(return_value={})
+            self.plugin._save_peer_keys = MagicMock(side_effect=lambda k: saved_keys.update(k))
+
+            old_announce = self._sign_with_custom_fields(peer_priv, {
+                'ver': 1,
+                'ts': 100,
+                'nonce': 'announce-old',
+                'sender': 'bot2',
+                'typ': 'KeyAnnounce',
+                'pubkey': peer_pub,
+            })
+            self.plugin.sc.getPosts.return_value = [{'ts': '600.1', 'text': old_announce}]
+
+            with patch('errForward.time.time', return_value=50000):
+                self.plugin.managePosts()
+
+            self.assertEqual(saved_keys.get('bot2'), peer_pub)
+
     def test_check_configuration_validates(self):
         full_cfg = self.plugin.get_configuration_template()
         self.assertIn('module', full_cfg)
