@@ -849,6 +849,52 @@ class TestErrForward(unittest.TestCase):
                 ['500.1', '500.2'],
             )
 
+    def test_manage_posts_cleans_up_expired_own_command_without_own_key_in_peer_keys(self):
+        with tempfile.TemporaryDirectory() as directory:
+            key_path = os.path.join(directory, 'bot1_key.pem')
+            peer_keys_path = os.path.join(directory, 'peer_keys.json')
+            with open(peer_keys_path, 'w') as f:
+                json.dump({}, f)
+
+            self.plugin.config.update({
+                'bot_id': 'bot1',
+                'priv_key_path': key_path,
+            })
+            private_key = self.plugin._load_private_key()
+
+            sent_messages = []
+            self.plugin.send = lambda to, text: sent_messages.append((str(to), text))
+            self.plugin.manage_command = MagicMock()
+            self.plugin.log.warning = MagicMock()
+
+            expired_own_cmd = self._sign_with_custom_fields(private_key, {
+                'ver': 1,
+                'ts': 1000,
+                'nonce': 'own-nonce-no-peer-key',
+                'req_id': 'req-no-peer-key',
+                'sender': 'bot1',
+                'typ': 'Cmd',
+                'cmd': '!status',
+                'args': '',
+                'reply_to': '@alice:test.org',
+                'frm': '@alice:test.org',
+            })
+            self.plugin.sc.getPosts.return_value = [{'ts': '600.1', 'text': expired_own_cmd}]
+
+            with patch('errForward.PEER_KEYS_FILE', peer_keys_path), \
+                 patch('errForward.time.time', return_value=1400):
+                self.plugin.managePosts()
+
+            self.plugin.manage_command.assert_not_called()
+            self.plugin.sc.deletePostId.assert_called_once_with('600.1')
+            self.assertEqual(len(sent_messages), 1)
+            self.assertEqual(sent_messages[0][0], '@alice:test.org')
+            self.assertIn('timed out', sent_messages[0][1])
+            self.assertTrue(any(
+                'expired_command_cleaned' in call.args[0]
+                for call in self.plugin.log.warning.call_args_list
+            ))
+
     def test_manage_posts_accepts_old_key_announce(self):
         from cryptography.hazmat.primitives.asymmetric import ed25519
         peer_priv = ed25519.Ed25519PrivateKey.generate()

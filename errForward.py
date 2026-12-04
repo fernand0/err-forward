@@ -193,6 +193,21 @@ class ErrForward(BotPlugin):
             result = False
         return result
 
+    def _get_own_public_key_b64(self):
+        """Return this bot's base64-encoded Ed25519 public key, or None if unavailable."""
+        pub_b64 = None
+        if self._has_signing_capability():
+            try:
+                private_key = self._load_private_key()
+                pub_bytes = private_key.public_key().public_bytes(
+                    encoding=serialization.Encoding.Raw,
+                    format=serialization.PublicFormat.Raw,
+                )
+                pub_b64 = base64.b64encode(pub_bytes).decode('ascii')
+            except Exception as e:
+                self.log.debug(f"Failed to load own public key: {e}")
+        return pub_b64
+
 
     def _try_verify_envelope(self, envelope_str):
         """Attempt to verify a signed envelope string.
@@ -226,8 +241,11 @@ class ErrForward(BotPlugin):
                 signed_message = payload
                 if payload and sig_b64 and sender:
                     peer_keys = self._load_peer_keys()
+                    own_bot_id = self._normalize_sender(self._get_bot_id() or '')
                     if payload.get('typ') == 'KeyAnnounce' and payload.get('pubkey'):
                         pub_b64 = payload.get('pubkey')
+                    elif sender == own_bot_id:
+                        pub_b64 = self._get_own_public_key_b64() or peer_keys.get(sender)
                     else:
                         pub_b64 = peer_keys.get(sender)
                     self.log.debug(f"Pub: {pub_b64}")
