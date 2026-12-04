@@ -38,6 +38,7 @@ MAX_MESSAGE_LENGTH = 3800  # Slightly less than 4000 to allow for JSON overhead
 # Default replay-protection windows (seconds)
 DEFAULT_REPLAY_WINDOW_SEC = 300
 DEFAULT_REPLY_REPLAY_WINDOW_SEC = 3600
+BOT_ID_FILENAME = 'errforward_bot_id'
 
 
 class _ForwardProxyIdentity:
@@ -67,25 +68,57 @@ class ErrForward(BotPlugin):
     user_name = None
     user_host = None
 
-    def _get_bot_id(self):
-        """Return configured bot_id or fallback to username::userhost."""
-        bot_id = None
-        if self.config and self.config.get('bot_id'):
-            bot_id = self.config.get('bot_id')
-        elif getattr(self, 'user_name', None) and getattr(self, 'user_host', None):
-            bot_id = f"{self.user_name}::{self.user_host}"
-        elif getattr(self, 'user_name', None):
-            bot_id = self.user_name
+    def _get_bot_id_path(self):
+        """Return the persistent path used for an automatically generated ID."""
+        bot_config = getattr(self._bot, 'bot_config', None)
+        bot_data_dir = getattr(bot_config, 'BOT_DATA_DIR', None)
+        user_errbot = os.path.expanduser('~/.errbot')
+
+        if bot_data_dir:
+            data_dir = bot_data_dir
+        elif os.path.isdir(user_errbot):
+            data_dir = user_errbot
         else:
-            bot_id = 'bot1'
+            data_dir = os.path.dirname(__file__)
+
+        if not os.path.isdir(data_dir):
+            raise RuntimeError(f"Bot data directory does not exist: {data_dir}")
+        return os.path.join(data_dir, BOT_ID_FILENAME)
+
+    def _get_bot_id(self):
+        """Return the configured or persistently generated protocol identity."""
+        configured = (self.config or {}).get('bot_id')
+        if configured and str(configured).strip():
+            return str(configured).strip()
+
+        bot_id_path = self._get_bot_id_path()
+        try:
+            with open(bot_id_path, 'r', encoding='ascii') as f:
+                bot_id = f.read().strip()
+        except FileNotFoundError:
+            bot_id = f"ef-{uuid.uuid4().hex}"
+            try:
+                with open(bot_id_path, 'x', encoding='ascii') as f:
+                    f.write(bot_id + '\n')
+                os.chmod(bot_id_path, 0o600)
+            except FileExistsError:
+                with open(bot_id_path, 'r', encoding='ascii') as f:
+                    bot_id = f.read().strip()
+            except OSError as e:
+                raise RuntimeError(
+                    f"Failed to persist generated bot_id to {bot_id_path}: {e}"
+                ) from e
+
+        if not bot_id:
+            raise RuntimeError(f"Persisted bot_id is empty: {bot_id_path}")
         return bot_id
 
     def _get_default_key_path(self):
         """Determine a sensible default path for the bot's private key.
         Prefers Errbot's BOT_DATA_DIR, then ~/.errbot, and falls back to the plugin dir.
         """
-        bot_id = self.config.get('bot_id') if self.config else None
-        key_name = f"{bot_id}_key.pem" if bot_id else "bot_key.pem"
+        bot_id = self._get_bot_id()
+        key_name = f"{bot_id}_key.pem"
 
         data_dir = getattr(getattr(self, '_bot', None), 'bot_config', None)
         bot_data_dir = getattr(data_dir, 'BOT_DATA_DIR', None)
@@ -387,6 +420,7 @@ class ErrForward(BotPlugin):
             self['userName'] = self.user_name
             self.user_host = self.config.get('user_host') or os.uname()[1]
             self['userHost'] = self.user_host
+            self.log.info(f"ErrForward bot_id: {self._get_bot_id()}")
 
             loaded = False
             try:

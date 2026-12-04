@@ -36,7 +36,7 @@ The plugin reads its configuration from Errbot’s plugin config (YAML/INI). The
 | `id_post_override` | (Optional) Name of the field that stores the post identifier for deletions. Leave empty to use defaults (`ts` for Slack, `id` for Gitter, etc.). | `ts` |
 | `user_name` | (Optional) Bot’s user name embedded in outgoing JSON. If empty, the OS user name is used. | `errbot-bot` |
 | `user_host` | (Optional) Bot’s host label embedded in outgoing JSON. If empty, the machine hostname is used. | `my-host` |
-| `bot_id` | (Optional) Stable identifier used in signed messages and key filenames. | `bot1` |
+| `bot_id` | (Optional) Stable identifier used in signed messages and key filenames. If empty, an opaque `ef-<uuid>` identifier is generated and persisted in Errbot’s data directory. | `ef-7f6e1d8b2f3c4a0f9b4a1d2c8e6f1023` |
 | `priv_key_path` | (Optional) PEM file containing the bot’s Ed25519 private key. | `/home/errbot/.errbot/bot1_key.pem` |
 | `forward_permissions` | Commands permitted for each trusted signed peer bot. Unknown peers and unlisted commands are denied. | `{'bot1': ['status', 'health']}` |
 | `forward_proxy_identity` | (Optional) Backend-shaped identity used as `frm` for forwarded commands. If omitted, one is derived from the receiver bot's own identifier (`bot_identifier`), falling back to `errforward`. | `errforward!~errforward@*` |
@@ -50,7 +50,9 @@ All the bots must write and read on the same channel.
 Forwarded commands are signed with an Ed25519 private key. If `priv_key_path`
 does not exist, ErrForward generates the key automatically when the plugin is
 activated and stores it with permissions restricted to the owner. The default
-filename is `<bot_id>_key.pem` (or `bot_key.pem` when no `bot_id` is configured).
+filename is `<bot_id>_key.pem`. When no `bot_id` is configured, ErrForward
+generates and persists an opaque identifier in `errforward_bot_id`, then uses
+that identifier for the key filename.
 The default location is Errbot’s `BOT_DATA_DIR`, then `~/.errbot`, and finally
 the plugin directory.
 

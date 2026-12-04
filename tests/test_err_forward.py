@@ -33,13 +33,16 @@ class DummyBot:
 class TestErrForward(unittest.TestCase):
     def setUp(self):
         self.bot = DummyBot()
+        self.data_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.data_dir.cleanup)
+        self.bot.bot_config.BOT_DATA_DIR = self.data_dir.name
         self.plugin = ErrForward(self.bot)
         self.plugin.user_name = 'testuser'
         self.plugin.user_host = 'testhost'
         self.plugin.channel = 'test-channel'
         self.plugin.sc = MagicMock()
         self.plugin.sc.getChannel.return_value = 'test-channel'
-        self.plugin.config = {'channel': 'test-channel'}
+        self.plugin.config = {'channel': 'test-channel', 'bot_id': 'bot1'}
 
     def test_get_my_ip(self):
         ip = self.plugin.getMyIP()
@@ -1061,19 +1064,22 @@ class TestErrForward(unittest.TestCase):
         self.plugin.config = {'bot_id': 'custom_bot'}
         self.assertEqual(self.plugin._get_bot_id(), 'custom_bot')
 
-        # 2. user_name and user_host fallback
+        # 2. Generate and persist an opaque ID when no override is configured
         self.plugin.config = {}
         self.plugin.user_name = 'alice'
         self.plugin.user_host = 'example.org'
-        self.assertEqual(self.plugin._get_bot_id(), 'alice::example.org')
+        bot_id = self.plugin._get_bot_id()
+        self.assertRegex(bot_id, r'^ef-[0-9a-f]{32}$')
+        with open(
+            os.path.join(self.data_dir.name, 'errforward_bot_id'),
+            encoding='ascii',
+        ) as f:
+            self.assertEqual(bot_id, f.read().strip())
 
-        # 3. user_name only
-        self.plugin.user_host = None
-        self.assertEqual(self.plugin._get_bot_id(), 'alice')
-
-        # 4. Default fallback
-        self.plugin.user_name = None
-        self.assertEqual(self.plugin._get_bot_id(), 'bot1')
+        # 3. A new plugin instance reuses the persisted ID
+        restarted = ErrForward(self.bot)
+        restarted.config = {}
+        self.assertEqual(restarted._get_bot_id(), bot_id)
 
     def test_normalize_sender(self):
         normalize = self.plugin._normalize_sender
@@ -1120,14 +1126,14 @@ class TestErrForward(unittest.TestCase):
             'typ': 'Msg',
             'userName': 'alice',
             'userHost': 'example.org',
-            'sender': 'alice::<http://example.org|example.org>',
+            'sender': 'bot1',
             'ver': 1,
             'ts': 10,
             'sig': 'dummy',
         })
         own_key_announce = json.dumps({
             'typ': 'KeyAnnounce',
-            'sender': 'alice::example.org',
+            'sender': 'bot1',
             'pubkey': 'abc',
             'ver': 1,
             'ts': 10,
@@ -1197,7 +1203,7 @@ class TestErrForward(unittest.TestCase):
         self.plugin.sc.setPosts.side_effect = None
         self.plugin.sc.getPosts.return_value = [
             {'ts': '1', 'text': json.dumps({'typ': 'Msg', 'userName': 'alice', 'userHost': 'example.org', 'args': 'Hello!'})},
-            {'ts': '2', 'text': json.dumps({'typ': 'KeyAnnounce', 'sender': 'alice::example.org', 'pubkey': 'abc', 'ver': 1, 'ts': 1, 'sig': 's'})},
+            {'ts': '2', 'text': json.dumps({'typ': 'KeyAnnounce', 'sender': 'bot1', 'pubkey': 'abc', 'ver': 1, 'ts': 1, 'sig': 's'})},
         ]
         self.plugin.sc.deletePostId.side_effect = [RuntimeError('rate limit'), None]
 
