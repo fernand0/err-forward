@@ -588,6 +588,7 @@ class ErrForward(BotPlugin):
             'user_host': '',
             'bot_id': '',
             'priv_key_path': '',
+            'previous_priv_key_path': '',
             'forward_permissions': {},
             'forward_proxy_identity': '',
             'security_level': 'strict',
