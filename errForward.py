@@ -237,11 +237,24 @@ class ErrForward(BotPlugin):
             pubkey = envelope['pubkey']
             signed_message = dict(envelope)
             signature = base64.b64decode(signed_message.pop('sig'), validate=True)
+            previous_signature = signed_message.pop('prev_sig', None)
             public_key = ed25519.Ed25519PublicKey.from_public_bytes(
                 base64.b64decode(pubkey, validate=True)
             )
             payload_json = json.dumps(signed_message, sort_keys=True).encode('utf-8')
             public_key.verify(signature, payload_json)
+            peer_keys = self._load_peer_keys()
+            existing_key = peer_keys.get(sender)
+            if existing_key and existing_key != pubkey:
+                if not previous_signature:
+                    return False
+                old_public_key = ed25519.Ed25519PublicKey.from_public_bytes(
+                    base64.b64decode(existing_key, validate=True)
+                )
+                old_public_key.verify(
+                    base64.b64decode(previous_signature, validate=True),
+                    payload_json,
+                )
         except (TypeError, ValueError, KeyError, json.JSONDecodeError):
             return False
         except Exception as e:
@@ -249,13 +262,37 @@ class ErrForward(BotPlugin):
             return False
 
         candidates = self._load_peer_key_candidates()
-        candidates[sender] = pubkey
+        if existing_key and existing_key != pubkey:
+            candidates[sender] = {
+                'pubkey': pubkey,
+                'payload': signed_message,
+                'prev_sig': previous_signature,
+            }
+        else:
+            candidates[sender] = pubkey
         self._save_peer_key_candidates(candidates)
         self.log.info(
             f"Stored untrusted peer key candidate for {sender} "
             f"(fingerprint={self._key_fingerprint(pubkey)})"
         )
         return True
+
+    def _sign_payload_with_key(self, payload, private_key):
+        payload_json = json.dumps(payload, sort_keys=True).encode('utf-8')
+        return base64.b64encode(private_key.sign(payload_json)).decode('utf-8')
+
+    def _load_previous_private_key(self):
+        previous_path = self.config.get('previous_priv_key_path') if self.config else None
+        if not previous_path or not os.path.exists(previous_path):
+            return None
+        try:
+            with open(previous_path, 'rb') as key_file:
+                return serialization.load_pem_private_key(
+                    key_file.read(), password=None
+                )
+        except Exception as e:
+            self.log.error(f"Failed to load previous private key: {e}")
+            return None
 
     def _sign_envelope(self, payload_dict):
         """Sign a message dict while keeping its command fields top-level."""
@@ -470,9 +507,21 @@ class ErrForward(BotPlugin):
         key_payload = self._build_message(typ='KeyAnnounce')
         key_payload['pubkey'] = base64.b64encode(pub_bytes).decode('utf-8')
 
+        key_announce = self._sign_envelope(key_payload)
+        previous_private_key = self._load_previous_private_key()
+        if previous_private_key:
+            key_announce_payload = json.loads(key_announce)
+            current_signature = key_announce_payload.pop('sig')
+            key_announce_payload['prev_sig'] = self._sign_payload_with_key(
+                dict(key_announce_payload),
+                previous_private_key,
+            )
+            key_announce_payload['sig'] = current_signature
+            key_announce = json.dumps(key_announce_payload)
+
         startup_posts = [
             (self._sign_envelope(hello_payload), "activation message"),
-            (self._sign_envelope(key_payload), "key announcement"),
+            (key_announce, "key announcement"),
         ]
         for post_body, label in startup_posts:
             try:
@@ -680,7 +729,12 @@ class ErrForward(BotPlugin):
         if not candidates:
             yield "No peer-key candidates are awaiting approval."
             return
-        for sender, pubkey in sorted(candidates.items()):
+        for sender, candidate in sorted(candidates.items()):
+            pubkey = (
+                candidate.get('pubkey')
+                if isinstance(candidate, dict)
+                else candidate
+            )
             yield f"{sender} {self._key_fingerprint(pubkey)}"
 
     @botcmd(name='approve_peer', admin_only=True)
@@ -693,7 +747,12 @@ class ErrForward(BotPlugin):
 
         sender, fingerprint = parts
         candidates = self._load_peer_key_candidates()
-        pubkey = candidates.get(sender)
+        candidate = candidates.get(sender)
+        pubkey = (
+            candidate.get('pubkey')
+            if isinstance(candidate, dict)
+            else candidate
+        )
         if not pubkey:
             yield f"No pending key candidate found for {sender}."
             return
@@ -731,7 +790,12 @@ class ErrForward(BotPlugin):
 
         sender, fingerprint = parts
         candidates = self._load_peer_key_candidates()
-        pubkey = candidates.get(sender)
+        candidate = candidates.get(sender)
+        pubkey = (
+            candidate.get('pubkey')
+            if isinstance(candidate, dict)
+            else candidate
+        )
         keys = self._load_peer_keys()
         old_pubkey = keys.get(sender)
         if not pubkey:
@@ -739,6 +803,9 @@ class ErrForward(BotPlugin):
             return
         if not old_pubkey:
             yield f"No approved key found for {sender}; use !approve_peer."
+            return
+        if not isinstance(candidate, dict):
+            yield f"Rotation proof missing for {sender}; request a new announcement."
             return
 
         expected = self._key_fingerprint(pubkey)
@@ -749,6 +816,25 @@ class ErrForward(BotPlugin):
                 reason='fingerprint_mismatch',
             )
             yield f"Fingerprint mismatch for {sender}."
+            return
+
+        try:
+            payload = candidate['payload']
+            signature = base64.b64decode(candidate['prev_sig'], validate=True)
+            old_public_key = ed25519.Ed25519PublicKey.from_public_bytes(
+                base64.b64decode(old_pubkey, validate=True)
+            )
+            old_public_key.verify(
+                signature,
+                json.dumps(payload, sort_keys=True).encode('utf-8'),
+            )
+        except (KeyError, TypeError, ValueError):
+            self._log_security_event(
+                'key_rotation_rejected',
+                sender=sender,
+                reason='invalid_previous_signature',
+            )
+            yield f"Invalid rotation proof for {sender}."
             return
 
         keys[sender] = pubkey

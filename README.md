@@ -38,6 +38,7 @@ The plugin reads its configuration from Errbot’s plugin config (YAML/INI). The
 | `user_host` | (Optional) Bot’s host label embedded in outgoing JSON. If empty, the machine hostname is used. | `my-host` |
 | `bot_id` | (Optional) Stable identifier used in signed messages and key filenames. If empty, an opaque `ef-<uuid>` identifier is generated and persisted in Errbot’s data directory. | `ef-7f6e1d8b2f3c4a0f9b4a1d2c8e6f1023` |
 | `priv_key_path` | (Optional) PEM file containing the bot’s Ed25519 private key. | `/home/errbot/.errbot/bot1_key.pem` |
+| `previous_priv_key_path` | (Optional) PEM file containing the previous Ed25519 private key during rotation. Its signature is included in the replacement key announcement. | `/home/errbot/.errbot/bot1_previous_key.pem` |
 | `forward_permissions` | Commands permitted for each trusted signed peer bot. Unknown peers and unlisted commands are denied. | `{'bot1': ['status', 'health']}` |
 | `forward_proxy_identity` | (Optional) Backend-shaped identity used as `frm` for forwarded commands. If omitted, one is derived from the receiver bot's own identifier (`bot_identifier`), falling back to `errforward`. | `errforward!~errforward@*` |
 | `security_level` | Security preset: `strict` requires preloaded peer keys and command permissions; `enrollment` stores unknown keys as untrusted candidates for admin approval; `permissive` accepts key replacement and bypasses command allowlists. | `strict` |
@@ -85,6 +86,9 @@ With `security_level: enrollment`, administrators can review discovered keys wit
 `peer_keys.json`; candidates remain untrusted until approval. A replacement key
 for an existing peer must be approved with
 `!rotate_peer <sender> <fingerprint>`.
+Replacement announcements must be signed by both the replacement key and the
+previous approved key. Configure `previous_priv_key_path` temporarily while
+rotating, then remove it after the announcement has been published.
 
 If you want a more detailed description of the main ideas you can read [A (non intelligent) chatbot multi-interface and distributed as a personal information manager.](https://dev.to/fernand0/a-non-intelligent-chatbot-multi-interface-and-distributed-as-a-personal-information-manager-5b2h) and of, course, do not hesitate to ask.
 

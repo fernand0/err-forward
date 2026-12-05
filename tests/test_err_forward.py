@@ -1026,10 +1026,35 @@ class TestErrForward(unittest.TestCase):
         self.assertEqual(candidates, {})
 
     def test_rotate_peer_replaces_approved_key_after_fingerprint_approval(self):
-        old_pub = 'AQIDBAUGBwgJCgsMDQ4PEA=='
-        new_pub = 'ERITFBUWFxgZGhscHR4fIA=='
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
+        old_priv = ed25519.Ed25519PrivateKey.generate()
+        new_priv = ed25519.Ed25519PrivateKey.generate()
+        old_pub = base64.b64encode(old_priv.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )).decode('ascii')
+        new_pub = base64.b64encode(new_priv.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )).decode('ascii')
+        payload = {
+            'ver': 1,
+            'ts': 100,
+            'nonce': 'rotation',
+            'sender': 'bot2',
+            'typ': 'KeyAnnounce',
+            'pubkey': new_pub,
+        }
+        previous_signature = base64.b64encode(old_priv.sign(
+            json.dumps(payload, sort_keys=True).encode('utf-8')
+        )).decode('ascii')
         fingerprint = self.plugin._key_fingerprint(new_pub)
-        candidates = {'bot2': new_pub}
+        candidates = {
+            'bot2': {
+                'pubkey': new_pub,
+                'payload': payload,
+                'prev_sig': previous_signature,
+            }
+        }
         approved = {'bot2': old_pub}
         self.plugin._load_peer_key_candidates = MagicMock(
             return_value=candidates
@@ -1074,21 +1099,56 @@ class TestErrForward(unittest.TestCase):
             self.plugin._save_peer_key_candidates = MagicMock(
                 side_effect=lambda keys: candidates.update(keys)
             )
-            announcement = self._sign_with_custom_fields(new_priv, {
+            payload = {
                 'ver': 1,
                 'ts': 100,
                 'nonce': 'rotation-candidate',
                 'sender': 'bot2',
                 'typ': 'KeyAnnounce',
                 'pubkey': new_pub,
-            })
+            }
+            announcement = json.loads(self._sign_with_custom_fields(new_priv, payload))
+            announcement['prev_sig'] = base64.b64encode(old_priv.sign(
+                json.dumps(payload, sort_keys=True).encode('utf-8')
+            )).decode('ascii')
             self.plugin.sc.getPosts.return_value = [
-                {'ts': 'rotation-1', 'text': announcement}
+                {'ts': 'rotation-1', 'text': json.dumps(announcement)}
             ]
 
             self.plugin.managePosts()
 
-            self.assertEqual(candidates.get('bot2'), new_pub)
+            self.assertEqual(candidates['bot2']['pubkey'], new_pub)
+
+    def test_enrollment_rejects_changed_key_without_previous_signature(self):
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
+        old_priv = ed25519.Ed25519PrivateKey.generate()
+        new_priv = ed25519.Ed25519PrivateKey.generate()
+        old_pub = base64.b64encode(old_priv.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )).decode('ascii')
+        new_pub = base64.b64encode(new_priv.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )).decode('ascii')
+        self.plugin.config['security_level'] = 'enrollment'
+        self.plugin._load_peer_keys = MagicMock(
+            return_value={'bot2': old_pub}
+        )
+        self.plugin._load_peer_key_candidates = MagicMock(return_value={})
+        self.plugin._save_peer_key_candidates = MagicMock()
+        announcement = self._sign_with_custom_fields(new_priv, {
+            'ver': 1,
+            'ts': 100,
+            'nonce': 'missing-previous-signature',
+            'sender': 'bot2',
+            'typ': 'KeyAnnounce',
+            'pubkey': new_pub,
+        })
+
+        self.assertFalse(
+            self.plugin._capture_key_announce_candidate(announcement)
+        )
+        self.plugin._save_peer_key_candidates.assert_not_called()
 
     def test_strict_mode_rejects_unknown_key_announce(self):
         from cryptography.hazmat.primitives.asymmetric import ed25519
