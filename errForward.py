@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import importlib
 import inspect
 import json
@@ -23,6 +24,10 @@ except ImportError:
 
 # Path to store peer public keys
 PEER_KEYS_FILE = os.path.join(os.path.dirname(__file__), 'peer_keys.json')
+PEER_KEY_CANDIDATES_FILE = os.path.join(
+    os.path.dirname(__file__),
+    'peer_key_candidates.json',
+)
 
 # Mapping of social modules to their respective message ID fields
 MODULE_ID_MAP = {
@@ -182,6 +187,35 @@ class ErrForward(BotPlugin):
         except Exception as e:
             self.log.error(f"Failed to save peer keys: {e}")
         return None
+
+    def _load_peer_key_candidates(self):
+        candidates = {}
+        if os.path.exists(PEER_KEY_CANDIDATES_FILE):
+            try:
+                with open(PEER_KEY_CANDIDATES_FILE, 'r') as f:
+                    candidates = json.load(f)
+            except Exception:
+                self.log.warning(
+                    "Failed to load peer_key_candidates.json, starting fresh."
+                )
+        return candidates if isinstance(candidates, dict) else {}
+
+    def _save_peer_key_candidates(self, candidates):
+        try:
+            with open(PEER_KEY_CANDIDATES_FILE, 'w') as f:
+                json.dump(candidates, f, indent=2)
+        except Exception as e:
+            self.log.error(f"Failed to save peer key candidates: {e}")
+        return None
+
+    @staticmethod
+    def _key_fingerprint(pubkey):
+        try:
+            key_bytes = base64.b64decode(pubkey, validate=True)
+        except (TypeError, ValueError):
+            return ''
+        digest = hashlib.sha256(key_bytes).hexdigest().upper()
+        return ':'.join(digest[index:index + 2] for index in range(0, len(digest), 2))
 
     def _sign_envelope(self, payload_dict):
         """Sign a message dict while keeping its command fields top-level."""
@@ -598,6 +632,54 @@ class ErrForward(BotPlugin):
         IP of the bot (legacy alias, restricted to bot administrators)
         """
         yield self.get_my_ip()
+
+    @botcmd(name='peer_candidates', template='monospace', admin_only=True)
+    def peer_candidates(self, mess, args):
+        """List untrusted peer-key candidates awaiting approval."""
+        candidates = self._load_peer_key_candidates()
+        if not candidates:
+            yield "No peer-key candidates are awaiting approval."
+            return
+        for sender, pubkey in sorted(candidates.items()):
+            yield f"{sender} {self._key_fingerprint(pubkey)}"
+
+    @botcmd(name='approve_peer', admin_only=True)
+    def approve_peer(self, mess, args):
+        """Approve a peer-key candidate by sender and fingerprint."""
+        parts = args if isinstance(args, (list, tuple)) else str(args or '').split()
+        if len(parts) != 2:
+            yield "Usage: !approve_peer <sender> <fingerprint>"
+            return
+
+        sender, fingerprint = parts
+        candidates = self._load_peer_key_candidates()
+        pubkey = candidates.get(sender)
+        if not pubkey:
+            yield f"No pending key candidate found for {sender}."
+            return
+
+        expected = self._key_fingerprint(pubkey)
+        if fingerprint.replace(':', '').upper() != expected.replace(':', ''):
+            self._log_security_event(
+                'key_approval_rejected',
+                sender=sender,
+                reason='fingerprint_mismatch',
+            )
+            yield f"Fingerprint mismatch for {sender}."
+            return
+
+        keys = self._load_peer_keys()
+        existing_key = keys.get(sender)
+        if existing_key and existing_key != pubkey:
+            yield f"Refusing to replace an existing key for {sender}."
+            return
+
+        keys[sender] = pubkey
+        self._save_peer_keys(keys)
+        candidates.pop(sender, None)
+        self._save_peer_key_candidates(candidates)
+        self.log.info(f"Approved peer public key for {sender}")
+        yield f"Approved peer key for {sender}."
 
     def _split_message(self, text, limit=MAX_MESSAGE_LENGTH):
         """
@@ -1268,9 +1350,18 @@ class ErrForward(BotPlugin):
                                     reason='unknown_sender',
                                 )
                                 continue
-                            keys[sender] = pubkey
-                            self._save_peer_keys(keys)
-                            self.log.info(f"Stored peer public key for {sender}")
+                            if self._get_security_level() == 'enrollment':
+                                candidates = self._load_peer_key_candidates()
+                                candidates[sender] = pubkey
+                                self._save_peer_key_candidates(candidates)
+                                self.log.info(
+                                    f"Stored untrusted peer key candidate for {sender} "
+                                    f"(fingerprint={self._key_fingerprint(pubkey)})"
+                                )
+                            else:
+                                keys[sender] = pubkey
+                                self._save_peer_keys(keys)
+                                self.log.info(f"Stored peer public key for {sender}")
                         elif existing_key == pubkey:
                             self.log.debug(
                                 f"Ignoring duplicate key announcement for {sender}"
@@ -1426,6 +1517,10 @@ class ErrForward(BotPlugin):
             except Exception as e:
                 res = {'text': [f"Error listing bots: {e}"]}
         return res
+
+    def errforward_listb(self, mess, args):
+        """Legacy Python API wrapper; not registered as a second bot command."""
+        return self.list_bots_cmd(mess, args)
 
     # Legacy CamelCase aliases for backwards compatibility
     prepareMessage = prepare_message

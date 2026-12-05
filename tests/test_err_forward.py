@@ -952,7 +952,7 @@ class TestErrForward(unittest.TestCase):
                 for call in self.plugin.log.warning.call_args_list
             ))
 
-    def test_manage_posts_accepts_old_key_announce_in_enrollment_mode(self):
+    def test_manage_posts_stores_unknown_key_as_enrollment_candidate(self):
         from cryptography.hazmat.primitives.asymmetric import ed25519
         peer_priv = ed25519.Ed25519PrivateKey.generate()
         peer_pub = base64.b64encode(
@@ -965,9 +965,12 @@ class TestErrForward(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self._configure_signing_peer(directory, own_id='bot1')
             self.plugin.config['security_level'] = 'enrollment'
-            saved_keys = {}
+            saved_candidates = {}
             self.plugin._load_peer_keys = MagicMock(return_value={})
-            self.plugin._save_peer_keys = MagicMock(side_effect=lambda k: saved_keys.update(k))
+            self.plugin._load_peer_key_candidates = MagicMock(return_value={})
+            self.plugin._save_peer_key_candidates = MagicMock(
+                side_effect=lambda k: saved_candidates.update(k)
+            )
 
             old_announce = self._sign_with_custom_fields(peer_priv, {
                 'ver': 1,
@@ -982,7 +985,39 @@ class TestErrForward(unittest.TestCase):
             with patch('errForward.time.time', return_value=50000):
                 self.plugin.managePosts()
 
-            self.assertEqual(saved_keys.get('bot2'), peer_pub)
+            self.assertEqual(saved_candidates.get('bot2'), peer_pub)
+
+    def test_approve_peer_requires_matching_fingerprint(self):
+        peer_pub = 'AQIDBAUGBwgJCgsMDQ4PEA=='
+        self.plugin._load_peer_key_candidates = MagicMock(
+            return_value={'bot2': peer_pub}
+        )
+        self.plugin._load_peer_keys = MagicMock(return_value={})
+        self.plugin._save_peer_keys = MagicMock()
+        self.plugin._save_peer_key_candidates = MagicMock()
+
+        result = list(self.plugin.approve_peer(None, ['bot2', '00:11']))
+
+        self.assertEqual(result, ['Fingerprint mismatch for bot2.'])
+        self.plugin._save_peer_keys.assert_not_called()
+
+    def test_approve_peer_moves_candidate_to_approved_keys(self):
+        peer_pub = 'AQIDBAUGBwgJCgsMDQ4PEA=='
+        fingerprint = self.plugin._key_fingerprint(peer_pub)
+        candidates = {'bot2': peer_pub}
+        approved = {}
+        self.plugin._load_peer_key_candidates = MagicMock(return_value=candidates)
+        self.plugin._load_peer_keys = MagicMock(return_value={})
+        self.plugin._save_peer_keys = MagicMock(
+            side_effect=lambda keys: approved.update(keys)
+        )
+        self.plugin._save_peer_key_candidates = MagicMock()
+
+        result = list(self.plugin.approve_peer(None, ['bot2', fingerprint]))
+
+        self.assertEqual(result, ['Approved peer key for bot2.'])
+        self.assertEqual(approved, {'bot2': peer_pub})
+        self.assertEqual(candidates, {})
 
     def test_strict_mode_rejects_unknown_key_announce(self):
         from cryptography.hazmat.primitives.asymmetric import ed25519
