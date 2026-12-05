@@ -1436,4 +1436,3 @@ class ErrForward(BotPlugin):
     managePosts = manage_posts
     forwardCommand = forward_command
     getMyIP = get_my_ip
-    errforward_listb = list_bots_cmd
