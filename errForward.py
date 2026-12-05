@@ -242,7 +242,13 @@ class ErrForward(BotPlugin):
                 base64.b64decode(pubkey, validate=True)
             )
             payload_json = json.dumps(signed_message, sort_keys=True).encode('utf-8')
-            public_key.verify(signature, payload_json)
+            signed_with_previous = dict(signed_message)
+            if previous_signature:
+                signed_with_previous['prev_sig'] = previous_signature
+            public_key.verify(
+                signature,
+                json.dumps(signed_with_previous, sort_keys=True).encode('utf-8'),
+            )
             peer_keys = self._load_peer_keys()
             existing_key = peer_keys.get(sender)
             if existing_key and existing_key != pubkey:
@@ -511,12 +517,16 @@ class ErrForward(BotPlugin):
         previous_private_key = self._load_previous_private_key()
         if previous_private_key:
             key_announce_payload = json.loads(key_announce)
-            current_signature = key_announce_payload.pop('sig')
+            key_announce_payload.pop('sig')
             key_announce_payload['prev_sig'] = self._sign_payload_with_key(
                 dict(key_announce_payload),
                 previous_private_key,
             )
-            key_announce_payload['sig'] = current_signature
+            current_private_key = self._load_private_key()
+            key_announce_payload['sig'] = self._sign_payload_with_key(
+                dict(key_announce_payload),
+                current_private_key,
+            )
             key_announce = json.dumps(key_announce_payload)
 
         startup_posts = [

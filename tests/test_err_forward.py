@@ -1111,6 +1111,10 @@ class TestErrForward(unittest.TestCase):
             announcement['prev_sig'] = base64.b64encode(old_priv.sign(
                 json.dumps(payload, sort_keys=True).encode('utf-8')
             )).decode('ascii')
+            announcement.pop('sig')
+            announcement['sig'] = base64.b64encode(new_priv.sign(
+                json.dumps(announcement, sort_keys=True).encode('utf-8')
+            )).decode('ascii')
             self.plugin.sc.getPosts.return_value = [
                 {'ts': 'rotation-1', 'text': json.dumps(announcement)}
             ]
