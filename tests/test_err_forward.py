@@ -166,6 +166,7 @@ class TestErrForward(unittest.TestCase):
             self.assertTrue(verified)
 
     def test_key_announce_verifies_with_announced_key_even_if_stale_key_in_peer_keys(self):
+        self.plugin.config['security_level'] = 'permissive'
         # Stale key in peer_keys for sender 'bot1'
         stale_priv = serialization.load_pem_private_key(
             self.plugin._load_private_key().private_bytes(
@@ -414,6 +415,24 @@ class TestErrForward(unittest.TestCase):
         self.assertFalse(
             self.plugin._forward_command_allowed('unknown', 'status', method)
         )
+
+    def test_security_level_defaults_to_strict(self):
+        self.assertEqual(self.plugin._get_security_level(), 'strict')
+
+    def test_permissive_security_level_bypasses_forward_command_allowlist(self):
+        self.plugin.config['security_level'] = 'permissive'
+        self.assertTrue(
+            self.plugin._forward_command_allowed('bot1', 'status', MagicMock())
+        )
+
+    def test_check_configuration_rejects_unknown_security_level(self):
+        from errbot import ValidationException
+
+        with self.assertRaises(ValidationException):
+            self.plugin.check_configuration({
+                'channel': 'general',
+                'security_level': 'unknown',
+            })
 
     def test_forward_permissions_require_explicit_admin_command_entry(self):
         self.plugin.config['forward_permissions'] = {
@@ -933,7 +952,7 @@ class TestErrForward(unittest.TestCase):
                 for call in self.plugin.log.warning.call_args_list
             ))
 
-    def test_manage_posts_accepts_old_key_announce(self):
+    def test_manage_posts_accepts_old_key_announce_in_enrollment_mode(self):
         from cryptography.hazmat.primitives.asymmetric import ed25519
         peer_priv = ed25519.Ed25519PrivateKey.generate()
         peer_pub = base64.b64encode(
@@ -945,6 +964,7 @@ class TestErrForward(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             self._configure_signing_peer(directory, own_id='bot1')
+            self.plugin.config['security_level'] = 'enrollment'
             saved_keys = {}
             self.plugin._load_peer_keys = MagicMock(return_value={})
             self.plugin._save_peer_keys = MagicMock(side_effect=lambda k: saved_keys.update(k))
@@ -963,6 +983,65 @@ class TestErrForward(unittest.TestCase):
                 self.plugin.managePosts()
 
             self.assertEqual(saved_keys.get('bot2'), peer_pub)
+
+    def test_strict_mode_rejects_unknown_key_announce(self):
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
+        peer_priv = ed25519.Ed25519PrivateKey.generate()
+        with tempfile.TemporaryDirectory() as directory:
+            self._configure_signing_peer(directory, own_id='bot1')
+            self.plugin._load_peer_keys = MagicMock(return_value={})
+            self.plugin._save_peer_keys = MagicMock()
+            announce = self._sign_with_custom_fields(peer_priv, {
+                'ver': 1,
+                'ts': 100,
+                'nonce': 'strict-unknown',
+                'sender': 'bot2',
+                'typ': 'KeyAnnounce',
+                'pubkey': base64.b64encode(
+                    peer_priv.public_key().public_bytes(
+                        encoding=serialization.Encoding.Raw,
+                        format=serialization.PublicFormat.Raw,
+                    )
+                ).decode('ascii'),
+            })
+            self.plugin.sc.getPosts.return_value = [{'ts': 'strict-1', 'text': announce}]
+
+            self.plugin.managePosts()
+
+            self.plugin._save_peer_keys.assert_not_called()
+
+    def test_enrollment_mode_does_not_overwrite_existing_key(self):
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
+        peer_priv = ed25519.Ed25519PrivateKey.generate()
+        peer_pub = base64.b64encode(
+            peer_priv.public_key().public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw,
+            )
+        ).decode('ascii')
+
+        with tempfile.TemporaryDirectory() as directory:
+            self._configure_signing_peer(directory, own_id='bot1')
+            self.plugin.config['security_level'] = 'enrollment'
+            self.plugin._load_peer_keys = MagicMock(
+                return_value={'bot2': peer_pub}
+            )
+            self.plugin._save_peer_keys = MagicMock()
+            announce = self._sign_with_custom_fields(peer_priv, {
+                'ver': 1,
+                'ts': 100,
+                'nonce': 'duplicate-key',
+                'sender': 'bot2',
+                'typ': 'KeyAnnounce',
+                'pubkey': peer_pub,
+            })
+            self.plugin.sc.getPosts.return_value = [{'ts': 'duplicate-1', 'text': announce}]
+
+            self.plugin.managePosts()
+
+            self.plugin._save_peer_keys.assert_not_called()
 
     def test_check_configuration_validates(self):
         full_cfg = self.plugin.get_configuration_template()

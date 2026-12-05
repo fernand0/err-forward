@@ -38,6 +38,7 @@ MAX_MESSAGE_LENGTH = 3800  # Slightly less than 4000 to allow for JSON overhead
 # Default replay-protection windows (seconds)
 DEFAULT_REPLAY_WINDOW_SEC = 300
 DEFAULT_REPLY_REPLAY_WINDOW_SEC = 3600
+SECURITY_LEVELS = {'strict', 'enrollment', 'permissive'}
 BOT_ID_FILENAME = 'errforward_bot_id'
 
 
@@ -275,7 +276,15 @@ class ErrForward(BotPlugin):
                 if payload and sig_b64 and sender:
                     peer_keys = self._load_peer_keys()
                     own_bot_id = self._normalize_sender(self._get_bot_id() or '')
-                    if payload.get('typ') == 'KeyAnnounce' and payload.get('pubkey'):
+                    security_level = self._get_security_level()
+                    if (
+                        payload.get('typ') == 'KeyAnnounce'
+                        and payload.get('pubkey')
+                        and (
+                            security_level == 'permissive'
+                            or (security_level == 'enrollment' and sender not in peer_keys)
+                        )
+                    ):
                         pub_b64 = payload.get('pubkey')
                     elif sender == own_bot_id:
                         pub_b64 = self._get_own_public_key_b64() or peer_keys.get(sender)
@@ -458,6 +467,7 @@ class ErrForward(BotPlugin):
             'priv_key_path': '',
             'forward_permissions': {},
             'forward_proxy_identity': '',
+            'security_level': 'strict',
             'announce_ip': False,
             'replay_window_sec': DEFAULT_REPLAY_WINDOW_SEC,
             'reply_replay_window_sec': DEFAULT_REPLY_REPLAY_WINDOW_SEC,
@@ -474,7 +484,18 @@ class ErrForward(BotPlugin):
         if not isinstance(configuration, dict) or not configuration.get('channel'):
             from errbot import ValidationException
             raise ValidationException("The 'channel' configuration key must not be empty.")
+        security_level = configuration.get('security_level', 'strict')
+        if security_level not in SECURITY_LEVELS:
+            from errbot import ValidationException
+            raise ValidationException(
+                f"'security_level' must be one of: {', '.join(sorted(SECURITY_LEVELS))}."
+            )
         return None
+
+    def _get_security_level(self):
+        """Return the configured security preset, defaulting to strict mode."""
+        configured = self.config.get('security_level') if self.config else None
+        return configured if configured in SECURITY_LEVELS else 'strict'
 
     def _check_config(self, option):
         """
@@ -487,6 +508,9 @@ class ErrForward(BotPlugin):
 
     def _forward_command_allowed(self, peer_id, command, method):
         """Check the explicit command policy for a signed forwarding peer."""
+        if self._get_security_level() == 'permissive':
+            return bool(peer_id)
+
         permissions = self.config.get('forward_permissions', {}) if self.config else {}
         if not peer_id or not isinstance(permissions, dict):
             return False
@@ -1235,9 +1259,36 @@ class ErrForward(BotPlugin):
                     self.log.debug(f"Sender: {sender} PubKey: {pubkey}")
                     if sender and pubkey:
                         keys = self._load_peer_keys()
-                        keys[sender] = pubkey
-                        self._save_peer_keys(keys)
-                        self.log.info(f"Stored peer public key for {sender}")
+                        existing_key = keys.get(sender)
+                        if existing_key is None:
+                            if self._get_security_level() == 'strict':
+                                self._log_security_event(
+                                    'key_announce_rejected',
+                                    sender=sender,
+                                    reason='unknown_sender',
+                                )
+                                continue
+                            keys[sender] = pubkey
+                            self._save_peer_keys(keys)
+                            self.log.info(f"Stored peer public key for {sender}")
+                        elif existing_key == pubkey:
+                            self.log.debug(
+                                f"Ignoring duplicate key announcement for {sender}"
+                            )
+                        elif self._get_security_level() == 'permissive':
+                            keys[sender] = pubkey
+                            self._save_peer_keys(keys)
+                            self._log_security_event(
+                                'key_announce_replaced',
+                                sender=sender,
+                                reason='permissive_security_level',
+                            )
+                        else:
+                            self._log_security_event(
+                                'key_announce_rejected',
+                                sender=sender,
+                                reason='key_change_requires_approval',
+                            )
                     continue  # Key announcement handled
                 msg_e = payload
             else:

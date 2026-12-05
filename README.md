@@ -40,6 +40,7 @@ The plugin reads its configuration from Errbot’s plugin config (YAML/INI). The
 | `priv_key_path` | (Optional) PEM file containing the bot’s Ed25519 private key. | `/home/errbot/.errbot/bot1_key.pem` |
 | `forward_permissions` | Commands permitted for each trusted signed peer bot. Unknown peers and unlisted commands are denied. | `{'bot1': ['status', 'health']}` |
 | `forward_proxy_identity` | (Optional) Backend-shaped identity used as `frm` for forwarded commands. If omitted, one is derived from the receiver bot's own identifier (`bot_identifier`), falling back to `errforward`. | `errforward!~errforward@*` |
+| `security_level` | Security preset: `strict` requires preloaded peer keys and command permissions; `enrollment` accepts unknown keys once without overwriting existing keys; `permissive` accepts key replacement and bypasses command allowlists. | `strict` |
 | `announce_ip` | (Optional) Include the bot's outbound IP in the startup announcement. Disabled by default. | `false` |
 | `replay_window_sec` | (Optional) Maximum age in seconds accepted for forwarded `Cmd` envelopes. Expired own `Cmd` posts are cleaned up by the sender. | `300` |
 | `reply_replay_window_sec` | (Optional) Maximum age in seconds accepted for forwarded `Rep` reply envelopes. | `3600` |
