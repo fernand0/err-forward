@@ -82,7 +82,9 @@ bot so that peers can verify signed commands.
 With `security_level: enrollment`, administrators can review discovered keys with
 `!peer_candidates` and approve a candidate using
 `!approve_peer <sender> <fingerprint>`. Approved keys are stored in
-`peer_keys.json`; candidates remain untrusted until approval.
+`peer_keys.json`; candidates remain untrusted until approval. A replacement key
+for an existing peer must be approved with
+`!rotate_peer <sender> <fingerprint>`.
 
 If you want a more detailed description of the main ideas you can read [A (non intelligent) chatbot multi-interface and distributed as a personal information manager.](https://dev.to/fernand0/a-non-intelligent-chatbot-multi-interface-and-distributed-as-a-personal-information-manager-5b2h) and of, course, do not hesitate to ask.
 

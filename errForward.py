@@ -217,6 +217,46 @@ class ErrForward(BotPlugin):
         digest = hashlib.sha256(key_bytes).hexdigest().upper()
         return ':'.join(digest[index:index + 2] for index in range(0, len(digest), 2))
 
+    def _capture_key_announce_candidate(self, envelope_str):
+        """Capture a valid self-signed key announcement without trusting it."""
+        if self._get_security_level() != 'enrollment':
+            return False
+        try:
+            envelope = json.loads(envelope_str)
+            if (
+                not isinstance(envelope, dict)
+                or envelope.get('typ') != 'KeyAnnounce'
+                or not envelope.get('sender')
+                or not envelope.get('pubkey')
+                or not envelope.get('sig')
+            ):
+                return False
+            sender = self._normalize_sender(envelope['sender'])
+            if sender == self._get_bot_id():
+                return False
+            pubkey = envelope['pubkey']
+            signed_message = dict(envelope)
+            signature = base64.b64decode(signed_message.pop('sig'), validate=True)
+            public_key = ed25519.Ed25519PublicKey.from_public_bytes(
+                base64.b64decode(pubkey, validate=True)
+            )
+            payload_json = json.dumps(signed_message, sort_keys=True).encode('utf-8')
+            public_key.verify(signature, payload_json)
+        except (TypeError, ValueError, KeyError, json.JSONDecodeError):
+            return False
+        except Exception as e:
+            self.log.debug(f"Failed to validate key candidate: {type(e).__name__}: {e}")
+            return False
+
+        candidates = self._load_peer_key_candidates()
+        candidates[sender] = pubkey
+        self._save_peer_key_candidates(candidates)
+        self.log.info(
+            f"Stored untrusted peer key candidate for {sender} "
+            f"(fingerprint={self._key_fingerprint(pubkey)})"
+        )
+        return True
+
     def _sign_envelope(self, payload_dict):
         """Sign a message dict while keeping its command fields top-level."""
         private_key = self._load_private_key()
@@ -680,6 +720,48 @@ class ErrForward(BotPlugin):
         self._save_peer_key_candidates(candidates)
         self.log.info(f"Approved peer public key for {sender}")
         yield f"Approved peer key for {sender}."
+
+    @botcmd(name='rotate_peer', admin_only=True)
+    def rotate_peer(self, mess, args):
+        """Approve a replacement key for an already-approved peer."""
+        parts = args if isinstance(args, (list, tuple)) else str(args or '').split()
+        if len(parts) != 2:
+            yield "Usage: !rotate_peer <sender> <fingerprint>"
+            return
+
+        sender, fingerprint = parts
+        candidates = self._load_peer_key_candidates()
+        pubkey = candidates.get(sender)
+        keys = self._load_peer_keys()
+        old_pubkey = keys.get(sender)
+        if not pubkey:
+            yield f"No pending key candidate found for {sender}."
+            return
+        if not old_pubkey:
+            yield f"No approved key found for {sender}; use !approve_peer."
+            return
+
+        expected = self._key_fingerprint(pubkey)
+        if fingerprint.replace(':', '').upper() != expected.replace(':', ''):
+            self._log_security_event(
+                'key_rotation_rejected',
+                sender=sender,
+                reason='fingerprint_mismatch',
+            )
+            yield f"Fingerprint mismatch for {sender}."
+            return
+
+        keys[sender] = pubkey
+        self._save_peer_keys(keys)
+        candidates.pop(sender, None)
+        self._save_peer_key_candidates(candidates)
+        self._log_security_event(
+            'key_rotated',
+            sender=sender,
+            old_fingerprint=self._key_fingerprint(old_pubkey),
+            new_fingerprint=expected,
+        )
+        yield f"Rotated peer key for {sender}."
 
     def _split_message(self, text, limit=MAX_MESSAGE_LENGTH):
         """
@@ -1383,6 +1465,7 @@ class ErrForward(BotPlugin):
                     continue  # Key announcement handled
                 msg_e = payload
             else:
+                self._capture_key_announce_candidate(raw_text)
                 if is_signed:
                     self.log.warning("Dropping unverifiable signed message")
                 else:
