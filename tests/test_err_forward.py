@@ -29,6 +29,9 @@ class DummyBot:
         mock_id.__str__.return_value = id_str
         return mock_id
 
+    def _process_command_filters(self, message, command, args, dry_run=False):
+        return message, command, args
+
 
 class TestErrForward(unittest.TestCase):
     def setUp(self):
@@ -285,12 +288,14 @@ class TestErrForward(unittest.TestCase):
             return f"Hello from {mess.frm}: {args}"
 
         self.bot.all_commands['testcmd'] = dummy_cmd
+        self.plugin.config['forward_permissions'] = {'bot1': ['testcmd']}
 
         msg_e = {
             'typ': 'Cmd',
             'cmd': '!testcmd',
             'args': 'hello%20world',
             'frm': '@sender:test.org',
+            'sender': 'bot1',
             'userName': 'otheruser',
             'userHost': 'otherhost'
         }
@@ -324,6 +329,7 @@ class TestErrForward(unittest.TestCase):
             self.plugin.config.update({
                 'bot_id': 'bot1',
                 'priv_key_path': key_path,
+                'forward_permissions': {'bot1': ['echo']},
             })
             private_key = self.plugin._load_private_key()
             public_key = base64.b64encode(
@@ -388,7 +394,7 @@ class TestErrForward(unittest.TestCase):
             {'ts': 'command-without-sender'},
         )
 
-        self.assertEqual(received_senders, [None])
+        self.assertEqual(received_senders, [])
         self.plugin.sc.deletePostId.assert_called_once_with('command-without-sender')
         self.assertTrue(any(
             'security_event=' in call.args[0]
@@ -513,7 +519,7 @@ class TestErrForward(unittest.TestCase):
             {'ts': 'command-with-foreign-sender'},
         )
 
-        self.assertEqual(received_senders, [None])
+        self.assertEqual(received_senders, [])
         self.plugin.sc.deletePostId.assert_called_once_with('command-with-foreign-sender')
 
     def test_chained_forward_execution(self):
@@ -1132,12 +1138,14 @@ class TestErrForward(unittest.TestCase):
         dummy_list._err_command_template = None
 
         self.bot.all_commands['list'] = dummy_list
+        self.plugin.config['forward_permissions'] = {'bot1': ['list']}
 
         msg_e = {
             'typ': 'Cmd',
             'cmd': '!list',
             'args': urllib.parse.quote('c0'),
             'frm': '@sender:test.org',
+            'sender': 'bot1',
             'userName': 'peer',
             'userHost': 'peerhost',
         }
@@ -1163,12 +1171,14 @@ class TestErrForward(unittest.TestCase):
         dummy_search._err_command_template = None
 
         self.bot.all_commands['search'] = dummy_search
+        self.plugin.config['forward_permissions'] = {'bot1': ['search']}
 
         msg_e = {
             'typ': 'Cmd',
             'cmd': '!search',
             'args': urllib.parse.quote('foo bar baz'),
             'frm': '@sender:test.org',
+            'sender': 'bot1',
             'userName': 'peer',
             'userHost': 'peerhost',
         }
@@ -1193,12 +1203,14 @@ class TestErrForward(unittest.TestCase):
         dummy_echo._err_command_template = None
 
         self.bot.all_commands['echo'] = dummy_echo
+        self.plugin.config['forward_permissions'] = {'bot1': ['echo']}
 
         msg_e = {
             'typ': 'Cmd',
             'cmd': '!echo',
             'args': urllib.parse.quote('hello world'),
             'frm': '@sender:test.org',
+            'sender': 'bot1',
             'userName': 'peer',
             'userHost': 'peerhost',
         }
