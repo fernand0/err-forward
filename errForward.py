@@ -367,17 +367,17 @@ class ErrForward(BotPlugin):
     def _publish_startup_posts(self, chan):
         """Publish signed activation (Hello!) and KeyAnnounce posts to the channel."""
         bot_prefix = getattr(self._bot.bot_config, 'BOT_PREFIX', '!')
-        backend = getattr(self._bot.bot_config, 'BACKEND', 'Unknown')
+        bot_identifier = self._get_bot_id()
+        ip_info = (
+            f" IP: {self.get_my_ip()}."
+            if self.config.get('announce_ip', False)
+            else ""
+        )
         private_key = self._load_private_key()
 
         hello_payload = self._build_message(
             typ='Msg',
-            args=(
-                f"Hello! IP: {self.get_my_ip()}. "
-                f"Commands [{bot_prefix}]. "
-                f"Name: {self.user_name}@{self.user_host}. "
-                f"Backend: {backend}"
-            ),
+            args=f"Bot '{bot_identifier}' online.{ip_info} Commands [{bot_prefix}].",
         )
 
         pub_bytes = private_key.public_key().public_bytes(
@@ -458,6 +458,7 @@ class ErrForward(BotPlugin):
             'priv_key_path': '',
             'forward_permissions': {},
             'forward_proxy_identity': '',
+            'announce_ip': False,
             'replay_window_sec': DEFAULT_REPLAY_WINDOW_SEC,
             'reply_replay_window_sec': DEFAULT_REPLY_REPLAY_WINDOW_SEC,
         }
@@ -560,17 +561,17 @@ class ErrForward(BotPlugin):
             pass
         return ip
 
-    @botcmd
+    @botcmd(admin_only=True)
     def myip(self, mess, args):
         """
-        IP of the bot
+        IP of the bot (restricted to bot administrators)
         """
         yield self.get_my_ip()
 
-    @botcmd
+    @botcmd(admin_only=True)
     def myIP(self, mess, args):
         """
-        IP of the bot (legacy alias)
+        IP of the bot (legacy alias, restricted to bot administrators)
         """
         yield self.get_my_ip()
 

@@ -49,6 +49,41 @@ class TestErrForward(unittest.TestCase):
         self.assertIsInstance(ip, str)
         self.assertTrue(len(ip) > 0)
 
+    def test_startup_announcement_is_sanitized(self):
+        self.plugin.config.update({'bot_id': 'ef-test-id', 'announce_ip': False})
+        self.plugin.user_name = 'alice'
+        self.plugin.user_host = 'server-01'
+        self.plugin.sc = MagicMock()
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.plugin.config['priv_key_path'] = os.path.join(directory, 'key.pem')
+            self.plugin._publish_startup_posts('test-channel')
+
+        hello = json.loads(self.plugin.sc.publishPost.call_args_list[0].args[0])
+        self.assertEqual(
+            hello['args'],
+            "Bot 'ef-test-id' online. Commands [!].",
+        )
+        self.assertNotIn('alice', hello['args'])
+        self.assertNotIn('server-01', hello['args'])
+        self.assertNotIn('TestBackend', hello['args'])
+        self.assertNotIn('IP:', hello['args'])
+
+    def test_startup_announcement_can_opt_in_to_ip(self):
+        self.plugin.config.update({'bot_id': 'ef-test-id', 'announce_ip': True})
+        self.plugin.get_my_ip = MagicMock(return_value='203.0.113.42')
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.plugin.config['priv_key_path'] = os.path.join(directory, 'key.pem')
+            self.plugin._publish_startup_posts('test-channel')
+
+        hello = json.loads(self.plugin.sc.publishPost.call_args_list[0].args[0])
+        self.assertIn("Bot 'ef-test-id' online. IP: 203.0.113.42. Commands [!].", hello['args'])
+
+    def test_ip_commands_are_admin_only(self):
+        self.assertTrue(ErrForward.myip._err_command_admin_only)
+        self.assertTrue(ErrForward.myIP._err_command_admin_only)
+
     def test_prepare_message(self):
         msg_json = self.plugin.prepareMessage(
             typ='Cmd',
