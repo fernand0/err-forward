@@ -41,7 +41,7 @@ The plugin reads its configuration from Errbot’s plugin config (YAML/INI). The
 | `previous_priv_key_path` | (Optional) PEM file containing the previous Ed25519 private key during rotation. Its signature is included in the replacement key announcement. | `/home/errbot/.errbot/bot1_previous_key.pem` |
 | `forward_permissions` | Commands permitted for each trusted signed peer bot. Unknown peers and unlisted commands are denied. | `{'bot1': ['status', 'health']}` |
 | `forward_proxy_identity` | (Optional) Backend-shaped identity used as `frm` for forwarded commands. If omitted, one is derived from the receiver bot's own identifier (`bot_identifier`), falling back to `errforward`. | `errforward!~errforward@*` |
-| `security_level` | Security preset: `strict` requires preloaded peer keys and command permissions; `enrollment` stores unknown keys as untrusted candidates for admin approval; `permissive` accepts key replacement and bypasses command allowlists. | `strict` |
+| `security_level` | Security preset (defaults to `strict`): `strict` requires preloaded peer keys and command permissions; `enrollment` stores unknown keys as untrusted candidates for admin approval; `permissive` accepts key replacement and bypasses command allowlists. | `strict` |
 | `announce_ip` | (Optional) Include the bot's outbound IP in the startup announcement. Disabled by default. | `false` |
 | `replay_window_sec` | (Optional) Maximum age in seconds accepted for forwarded `Cmd` envelopes. Expired own `Cmd` posts are cleaned up by the sender. | `300` |
 | `reply_replay_window_sec` | (Optional) Maximum age in seconds accepted for forwarded `Rep` reply envelopes. | `3600` |
@@ -81,10 +81,11 @@ Keep the private key secret. The corresponding public key is announced by the
 bot so that peers can verify signed commands.
 
 With `security_level: enrollment`, administrators can review discovered keys with
-`!peer_candidates` and approve a candidate using
+the admin-only commands `!peer_candidates` and approve a candidate using
 `!approve_peer <sender> <fingerprint>`. Approved keys are stored in
-`peer_keys.json`; candidates remain untrusted until approval. A replacement key
-for an existing peer must be approved with
+`peer_keys.json` (and pending candidates in `peer_key_candidates.json`) inside
+the plugin directory; candidates remain untrusted until approval. A replacement
+key for an existing peer must be approved with
 `!rotate_peer <sender> <fingerprint>`.
 Replacement announcements must be signed by both the replacement key and the
 previous approved key. Configure `previous_priv_key_path` temporarily while
