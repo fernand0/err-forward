@@ -1123,6 +1123,75 @@ class TestErrForward(unittest.TestCase):
 
             self.assertEqual(candidates['bot2']['pubkey'], new_pub)
 
+    def test_enrollment_captures_rotation_candidate_with_slack_linked_userhost(self):
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
+        old_priv = ed25519.Ed25519PrivateKey.generate()
+        new_priv = ed25519.Ed25519PrivateKey.generate()
+        new_pub = base64.b64encode(
+            new_priv.public_key().public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw,
+            )
+        ).decode('ascii')
+        with tempfile.TemporaryDirectory() as directory:
+            self._configure_signing_peer(directory, own_id='bot1')
+            self.plugin.config['security_level'] = 'enrollment'
+            old_pub = base64.b64encode(
+                old_priv.public_key().public_bytes(
+                    encoding=serialization.Encoding.Raw,
+                    format=serialization.PublicFormat.Raw,
+                )
+            ).decode('ascii')
+            approved = {'bot2': old_pub}
+            self.plugin._load_peer_keys = MagicMock(return_value=approved)
+            self.plugin._save_peer_keys = MagicMock(
+                side_effect=lambda keys: approved.update(keys)
+            )
+            candidates = {}
+            self.plugin._load_peer_key_candidates = MagicMock(
+                side_effect=lambda: dict(candidates)
+            )
+            self.plugin._save_peer_key_candidates = MagicMock(
+                side_effect=lambda keys: candidates.clear() or candidates.update(keys)
+            )
+            payload = {
+                'ver': 1,
+                'ts': 100,
+                'nonce': 'rotation-slack-host',
+                'sender': 'bot2',
+                'userHost': 'elmundoesimperfecto.com',
+                'typ': 'KeyAnnounce',
+                'pubkey': new_pub,
+            }
+            announcement = json.loads(self._sign_with_custom_fields(new_priv, payload))
+            announcement['prev_sig'] = base64.b64encode(old_priv.sign(
+                json.dumps(payload, sort_keys=True).encode('utf-8')
+            )).decode('ascii')
+            announcement.pop('sig')
+            announcement['sig'] = base64.b64encode(new_priv.sign(
+                json.dumps(announcement, sort_keys=True).encode('utf-8')
+            )).decode('ascii')
+            # Simulate Slack auto-linking userHost in the posted channel message
+            announcement['userHost'] = '<http://elmundoesimperfecto.com|elmundoesimperfecto.com>'
+            self.plugin.sc.getPosts.return_value = [
+                {'ts': 'rotation-slack-1', 'text': json.dumps(announcement)}
+            ]
+
+            self.plugin.managePosts()
+
+            self.assertIn('bot2', candidates)
+            self.assertEqual(candidates['bot2']['pubkey'], new_pub)
+            self.assertEqual(
+                candidates['bot2']['payload']['userHost'],
+                'elmundoesimperfecto.com',
+            )
+
+            fingerprint = self.plugin._key_fingerprint(new_pub)
+            result = list(self.plugin.rotate_peer(None, ['bot2', fingerprint]))
+            self.assertEqual(result, ['Rotated peer key for bot2.'])
+            self.assertEqual(approved['bot2'], new_pub)
+
     def test_enrollment_rejects_changed_key_without_previous_signature(self):
         from cryptography.hazmat.primitives.asymmetric import ed25519
 

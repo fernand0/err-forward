@@ -217,6 +217,18 @@ class ErrForward(BotPlugin):
         digest = hashlib.sha256(key_bytes).hexdigest().upper()
         return ':'.join(digest[index:index + 2] for index in range(0, len(digest), 2))
 
+    def _normalize_signed_payload(self, envelope):
+        """Return a copy of envelope without sig and with Slack markup stripped."""
+        sender = self._normalize_sender(envelope.get('sender') or '')
+        payload = dict(envelope)
+        payload.pop('sig', None)
+        # Restore normalized sender and userHost so payload matches what was signed
+        if sender:
+            payload['sender'] = sender
+        if payload.get('userHost'):
+            payload['userHost'] = self._normalize_user_host(payload['userHost'])
+        return payload, sender
+
     def _capture_key_announce_candidate(self, envelope_str):
         """Capture a valid self-signed key announcement without trusting it."""
         if self._get_security_level() != 'enrollment':
@@ -231,12 +243,11 @@ class ErrForward(BotPlugin):
                 or not envelope.get('sig')
             ):
                 return False
-            sender = self._normalize_sender(envelope['sender'])
+            signed_message, sender = self._normalize_signed_payload(envelope)
             if sender == self._get_bot_id():
                 return False
             pubkey = envelope['pubkey']
-            signed_message = dict(envelope)
-            signature = base64.b64decode(signed_message.pop('sig'), validate=True)
+            signature = base64.b64decode(envelope['sig'], validate=True)
             previous_signature = signed_message.pop('prev_sig', None)
             public_key = ed25519.Ed25519PublicKey.from_public_bytes(
                 base64.b64decode(pubkey, validate=True)
@@ -378,16 +389,7 @@ class ErrForward(BotPlugin):
                 is_signed = True
                 sig_b64 = envelope.get('sig')
                 self.log.debug(f"Signature: {sig_b64}")
-                sender = self._normalize_sender(envelope.get('sender') or '')
-                payload = dict(envelope)
-                payload.pop('sig', None)
-                # Restore normalized sender so payload matches what was originally signed
-                if sender:
-                    payload['sender'] = sender
-
-                # Normalize userHost if present
-                if payload.get('userHost'):
-                    payload['userHost'] = self._normalize_user_host(payload['userHost'])
+                payload, sender = self._normalize_signed_payload(envelope)
 
                 signed_message = payload
                 if payload and sig_b64 and sender:
