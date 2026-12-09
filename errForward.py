@@ -1,5 +1,6 @@
 import base64
 from collections.abc import Mapping
+import difflib
 import hashlib
 import importlib
 import inspect
@@ -612,10 +613,13 @@ class ErrForward(BotPlugin):
 
     def _merge_configuration(self, configuration):
         """Merge partial config values over active config and template defaults."""
-        merged = dict(self.get_configuration_template())
+        template = self.get_configuration_template()
+        merged = dict(template)
         current = getattr(self, 'config', None)
         if isinstance(current, Mapping):
-            merged.update(current)
+            for key in template:
+                if key in current:
+                    merged[key] = current[key]
         if isinstance(configuration, Mapping):
             merged.update(configuration)
         return merged
@@ -645,6 +649,20 @@ class ErrForward(BotPlugin):
 
         if not isinstance(configuration, Mapping):
             raise ValidationException("Configuration must be a dictionary.")
+
+        template = self.get_configuration_template()
+        unknown_keys = sorted(set(configuration.keys()) - set(template.keys()))
+        if unknown_keys:
+            suggestions = []
+            for key in unknown_keys:
+                matches = difflib.get_close_matches(str(key), template.keys(), n=1, cutoff=0.6)
+                if matches:
+                    suggestions.append(f"'{key}' (did you mean '{matches[0]}'?)")
+                else:
+                    suggestions.append(f"'{key}'")
+            raise ValidationException(
+                f"Unknown configuration key(s): {', '.join(suggestions)}."
+            )
 
         merged = self._merge_configuration(configuration)
 

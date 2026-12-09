@@ -1305,10 +1305,26 @@ class TestErrForward(unittest.TestCase):
             'channel': 'general',
             'bot_id': 'bot1',
             'priv_key_path': '/tmp/test_key.pem',
-            'require_signature': True
+            'announce_ip': True,
         }
         # Should not raise ValidationException
         self.plugin.check_configuration(cfg)
+
+    def test_check_configuration_rejects_unknown_keys_and_suggests_typos(self):
+        from errbot import ValidationException
+
+        with self.assertRaises(ValidationException) as ctx:
+            self.plugin.check_configuration({'security-level': 'permissive'})
+
+        self.assertIn('security-level', str(ctx.exception))
+        self.assertIn('security_level', str(ctx.exception))
+
+        # Stale unknown keys already present on self.config should be pruned on configure()
+        self.plugin.config['security-level'] = 'permissive'
+        self.plugin.check_configuration({'security_level': 'enrollment'})
+        self.plugin.configure({'security_level': 'enrollment'})
+        self.assertNotIn('security-level', self.plugin.config)
+        self.assertEqual(self.plugin.config['security_level'], 'enrollment')
 
     def test_configure_merges_partial_updates_with_defaults_and_existing(self):
         plugin = ErrForward(self.bot)
