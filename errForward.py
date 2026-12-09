@@ -1,4 +1,5 @@
 import base64
+from collections.abc import Mapping
 import hashlib
 import importlib
 import inspect
@@ -609,23 +610,70 @@ class ErrForward(BotPlugin):
             'reply_replay_window_sec': DEFAULT_REPLY_REPLAY_WINDOW_SEC,
         }
 
+    def _merge_configuration(self, configuration):
+        """Merge partial config values over active config and template defaults."""
+        merged = dict(self.get_configuration_template())
+        current = getattr(self, 'config', None)
+        if isinstance(current, Mapping):
+            merged.update(current)
+        if isinstance(configuration, Mapping):
+            merged.update(configuration)
+        return merged
+
+    def configure(self, configuration):
+        """Merge partial updates with existing config/defaults and delegate to super()."""
+        if configuration is None or not isinstance(configuration, Mapping):
+            super().configure(configuration)
+        else:
+            merged = self._merge_configuration(configuration)
+            super().configure(merged)
+
+            # Real Errbot persists the raw dict from `!plugin config` before calling
+            # configure(); write back the merged dict so restarts and inspections keep
+            # previously configured parameters.
+            plugin_manager = getattr(self._bot, 'plugin_manager', None)
+            plugin_name = getattr(self, 'name', None) or self.__class__.__name__
+            if (
+                plugin_manager is not None
+                and callable(getattr(plugin_manager, 'set_plugin_configuration', None))
+            ):
+                plugin_manager.set_plugin_configuration(plugin_name, dict(merged))
+        return None
+
     def check_configuration(self, configuration):
-        if hasattr(super(), 'check_configuration'):
-            # Only delegate to super if keys strictly match the template,
-            # allowing optional extra keys without triggering Errbot's strict
-            # mismatch error.
-            template = self.get_configuration_template()
-            if isinstance(configuration, dict) and set(configuration.keys()) == set(template.keys()):
-                super().check_configuration(configuration)
-        if not isinstance(configuration, dict) or not configuration.get('channel'):
-            from errbot import ValidationException
+        from errbot import ValidationException
+
+        if not isinstance(configuration, Mapping):
+            raise ValidationException("Configuration must be a dictionary.")
+
+        merged = self._merge_configuration(configuration)
+
+        channel = merged.get('channel')
+        if not isinstance(channel, str) or not channel.strip():
             raise ValidationException("The 'channel' configuration key must not be empty.")
-        security_level = configuration.get('security_level', 'strict')
+
+        security_level = merged.get('security_level', 'strict')
         if security_level not in SECURITY_LEVELS:
-            from errbot import ValidationException
             raise ValidationException(
                 f"'security_level' must be one of: {', '.join(sorted(SECURITY_LEVELS))}."
             )
+
+        permissions = merged.get('forward_permissions', {})
+        if permissions is not None and not isinstance(permissions, Mapping):
+            raise ValidationException("'forward_permissions' must be a dictionary.")
+
+        if 'announce_ip' in merged and not isinstance(merged['announce_ip'], bool):
+            raise ValidationException("'announce_ip' must be a boolean.")
+
+        for window_key in ('replay_window_sec', 'reply_replay_window_sec'):
+            window_val = merged.get(window_key)
+            if (
+                not isinstance(window_val, (int, float))
+                or isinstance(window_val, bool)
+                or window_val <= 0
+            ):
+                raise ValidationException(f"'{window_key}' must be a positive number.")
+
         return None
 
     def _get_security_level(self):

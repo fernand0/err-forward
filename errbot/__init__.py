@@ -24,6 +24,9 @@ class BotPlugin:
     def activate(self):
         pass
 
+    def configure(self, configuration):
+        self.config = configuration
+
     def check_configuration(self, configuration):
         pass
 

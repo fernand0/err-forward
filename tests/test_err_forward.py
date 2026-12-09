@@ -1310,6 +1310,59 @@ class TestErrForward(unittest.TestCase):
         # Should not raise ValidationException
         self.plugin.check_configuration(cfg)
 
+    def test_configure_merges_partial_updates_with_defaults_and_existing(self):
+        plugin = ErrForward(self.bot)
+        plugin.config = None
+        plugin._name = 'ErrForward'
+        plugin_manager = MagicMock()
+        self.bot.plugin_manager = plugin_manager
+
+        initial = {'channel': 'ops', 'bot_id': 'my-bot', 'forward_permissions': {'peer1': ['status']}}
+        plugin.check_configuration(initial)
+        plugin.configure(initial)
+
+        self.assertEqual(plugin.config['channel'], 'ops')
+        self.assertEqual(plugin.config['bot_id'], 'my-bot')
+        self.assertEqual(plugin.config['forward_permissions'], {'peer1': ['status']})
+        self.assertEqual(plugin.config['security_level'], 'strict')
+        self.assertFalse(plugin.config['announce_ip'])
+
+        # Partial update of only 2 keys must retain prior custom settings
+        partial = {'security_level': 'enrollment', 'announce_ip': True}
+        plugin.check_configuration(partial)
+        plugin.configure(partial)
+
+        self.assertEqual(plugin.config['channel'], 'ops')
+        self.assertEqual(plugin.config['bot_id'], 'my-bot')
+        self.assertEqual(plugin.config['forward_permissions'], {'peer1': ['status']})
+        self.assertEqual(plugin.config['security_level'], 'enrollment')
+        self.assertTrue(plugin.config['announce_ip'])
+        plugin_manager.set_plugin_configuration.assert_called_with('ErrForward', dict(plugin.config))
+
+    def test_configure_none_leaves_plugin_unconfigured(self):
+        plugin = ErrForward(self.bot)
+        plugin.configure(None)
+        self.assertIsNone(plugin.config)
+
+    def test_check_configuration_validates_partial_field_types(self):
+        from errbot import ValidationException
+
+        self.plugin.config = {'channel': 'ops', 'security_level': 'strict'}
+        self.plugin.check_configuration({'announce_ip': True})
+
+        for bad_update in (
+            None,
+            {'channel': '   '},
+            {'security_level': 'bad'},
+            {'forward_permissions': ['not-a-dict']},
+            {'announce_ip': 'true'},
+            {'replay_window_sec': 0},
+            {'reply_replay_window_sec': True},
+        ):
+            with self.subTest(bad_update=bad_update):
+                with self.assertRaises(ValidationException):
+                    self.plugin.check_configuration(bad_update)
+
     def test_default_key_path_and_loading(self):
         default_path = self.plugin._get_default_key_path()
         self.assertTrue(len(default_path) > 0)

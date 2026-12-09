@@ -27,7 +27,13 @@ The channel used for communication is a bot config, for example:
 
 ## Configuration
 
-The plugin reads its configuration from Errbot’s plugin config (YAML/INI). The required keys are:
+The plugin reads its configuration from Errbot’s plugin config (YAML/INI). You only need to specify the keys you want to set or change—omitted keys keep their current values (when already configured) or fall back to template defaults:
+
+```text
+!plugin config ErrForward {'security_level': 'enrollment'}
+```
+
+The available keys are:
 
 | Key | Description | Example |
 |-----|-------------|---------|
