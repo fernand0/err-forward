@@ -1326,33 +1326,40 @@ class TestErrForward(unittest.TestCase):
         self.assertNotIn('security-level', self.plugin.config)
         self.assertEqual(self.plugin.config['security_level'], 'enrollment')
 
-    def test_configure_merges_partial_updates_with_defaults_and_existing(self):
+    def test_configure_merges_partial_updates_with_existing_without_template_bloat(self):
+        from errbot import ValidationException
+
         plugin = ErrForward(self.bot)
         plugin.config = None
         plugin._name = 'ErrForward'
         plugin_manager = MagicMock()
         self.bot.plugin_manager = plugin_manager
 
+        with self.assertRaises(ValidationException):
+            plugin.check_configuration({'security_level': 'enrollment'})
+
         initial = {'channel': 'ops', 'bot_id': 'my-bot', 'forward_permissions': {'peer1': ['status']}}
         plugin.check_configuration(initial)
         plugin.configure(initial)
 
-        self.assertEqual(plugin.config['channel'], 'ops')
-        self.assertEqual(plugin.config['bot_id'], 'my-bot')
-        self.assertEqual(plugin.config['forward_permissions'], {'peer1': ['status']})
-        self.assertEqual(plugin.config['security_level'], 'strict')
-        self.assertFalse(plugin.config['announce_ip'])
+        self.assertEqual(plugin.config, initial)
+        self.assertEqual(plugin._get_security_level(), 'strict')
 
-        # Partial update of only 2 keys must retain prior custom settings
+        # Partial update of only 2 keys must retain prior custom settings without adding template defaults
         partial = {'security_level': 'enrollment', 'announce_ip': True}
         plugin.check_configuration(partial)
         plugin.configure(partial)
 
-        self.assertEqual(plugin.config['channel'], 'ops')
-        self.assertEqual(plugin.config['bot_id'], 'my-bot')
-        self.assertEqual(plugin.config['forward_permissions'], {'peer1': ['status']})
-        self.assertEqual(plugin.config['security_level'], 'enrollment')
-        self.assertTrue(plugin.config['announce_ip'])
+        self.assertEqual(
+            plugin.config,
+            {
+                'channel': 'ops',
+                'bot_id': 'my-bot',
+                'forward_permissions': {'peer1': ['status']},
+                'security_level': 'enrollment',
+                'announce_ip': True,
+            },
+        )
         plugin_manager.set_plugin_configuration.assert_called_with('ErrForward', dict(plugin.config))
 
     def test_configure_none_leaves_plugin_unconfigured(self):

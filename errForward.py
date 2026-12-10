@@ -612,20 +612,20 @@ class ErrForward(BotPlugin):
         }
 
     def _merge_configuration(self, configuration):
-        """Merge partial config values over active config and template defaults."""
+        """Merge partial config values over the active configuration."""
         template = self.get_configuration_template()
-        merged = dict(template)
         current = getattr(self, 'config', None)
+        merged = {}
         if isinstance(current, Mapping):
-            for key in template:
-                if key in current:
-                    merged[key] = current[key]
+            for key, value in current.items():
+                if key in template:
+                    merged[key] = value
         if isinstance(configuration, Mapping):
             merged.update(configuration)
         return merged
 
     def configure(self, configuration):
-        """Merge partial updates with existing config/defaults and delegate to super()."""
+        """Merge partial updates with the active configuration and delegate to super()."""
         if configuration is None or not isinstance(configuration, Mapping):
             super().configure(configuration)
         else:
@@ -684,13 +684,14 @@ class ErrForward(BotPlugin):
             raise ValidationException("'announce_ip' must be a boolean.")
 
         for window_key in ('replay_window_sec', 'reply_replay_window_sec'):
-            window_val = merged.get(window_key)
-            if (
-                not isinstance(window_val, (int, float))
-                or isinstance(window_val, bool)
-                or window_val <= 0
-            ):
-                raise ValidationException(f"'{window_key}' must be a positive number.")
+            if window_key in merged:
+                window_val = merged[window_key]
+                if (
+                    not isinstance(window_val, (int, float))
+                    or isinstance(window_val, bool)
+                    or window_val <= 0
+                ):
+                    raise ValidationException(f"'{window_key}' must be a positive number.")
 
         return None
 
