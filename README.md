@@ -93,9 +93,49 @@ the admin-only commands `!peer_candidates` and approve a candidate using
 the plugin directory; candidates remain untrusted until approval. A replacement
 key for an existing peer must be approved with
 `!rotate_peer <sender> <fingerprint>`.
-Replacement announcements must be signed by both the replacement key and the
-previous approved key. Configure `previous_priv_key_path` temporarily while
-rotating, then remove it after the announcement has been published.
+
+### Rotating an approved peer key
+
+The rotation workflow is deliberately two-step: the peer proves
+possession of both keys, and an administrator confirms the replacement by its
+fingerprint.
+
+1. On the peer being rotated, keep its current private key available as the
+   `previous_priv_key_path`, and configure a new `priv_key_path`. For example:
+
+   ```text
+   !plugin config ErrForward {
+       'security_level': 'enrollment',
+       'priv_key_path': '/home/errbot/.errbot/bot2_new_key.pem',
+       'previous_priv_key_path': '/home/errbot/.errbot/bot2_key.pem'
+   }
+   ```
+
+   The replacement `KeyAnnounce` is signed by the new key (`sig`) and the
+   previously approved key (`prev_sig`). Do not delete or replace the old key
+   until the announcement has been published.
+2. On the receiving bot, run the admin-only command
+   `!peer_candidates` and copy the replacement key's fingerprint.
+3. Approve the candidate with:
+
+   ```text
+   !rotate_peer <sender> <fingerprint>
+   ```
+
+   The command checks that the fingerprint matches the candidate and that
+   `prev_sig` verifies with the currently approved key before replacing the
+   entry in `peer_keys.json`.
+4. Remove `previous_priv_key_path` from the rotating peer's configuration and
+   keep the new private key protected with owner-only permissions.
+
+If a peer has lost its previous private key (and therefore cannot sign a
+rotation announcement with `prev_sig`), `!rotate_peer` and `!approve_peer` will
+both refuse to replace the existing key. To re-enroll that peer, remove its
+`<sender>` entry from `peer_keys.json` (and any stale entry in
+`peer_key_candidates.json`) in the plugin directory, have the peer publish a
+new key announcement, and approve it with `!approve_peer <sender> <fingerprint>`
+(or update its public key directly in `peer_keys.json` when running with
+`security_level: strict`).
 
 If you want a more detailed description of the main ideas you can read [A (non intelligent) chatbot multi-interface and distributed as a personal information manager.](https://dev.to/fernand0/a-non-intelligent-chatbot-multi-interface-and-distributed-as-a-personal-information-manager-5b2h) and of, course, do not hesitate to ask.
 
