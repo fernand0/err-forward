@@ -653,14 +653,50 @@ class TestErrForward(unittest.TestCase):
         self.assertEqual(forwarded['exec_as'], 'guest')
 
         # Broadcast with *
-        self.plugin.sc.getBots.return_value = ['2026-11-13 [!] 127.0.0.1 bot1']
+        self.plugin.sc.getPosts.return_value = [{
+            'text': 'Hello! IP: 127.0.0.1. Commands [!]. '
+                    'Name: "bot1". Backend: TestBackend',
+            'sent': '2026-11-13T10:00:00Z',
+        }]
         res = self.plugin.forwardCommand(msg, '*status')
         self.assertIn("Broadcasted 'status'", res)
 
     def test_errforward_listb_without_end_artifact(self):
-        self.plugin.sc.getBots.return_value = ['bot1', 'bot2']
+        self.plugin.sc.getPosts.return_value = [{
+            'text': 'Hello! IP: 127.0.0.1. Commands [!]. '
+                    'Name: "bot1". Backend: TestBackend',
+            'sent': '2026-11-13T10:00:00Z',
+        }, {
+            'text': 'Hello! IP: 127.0.0.2. Commands [>]. '
+                    'Name: "bot2". Backend: TestBackend',
+            'sent': '2026-11-13T10:00:00Z',
+        }]
         res = self.plugin.errforward_listb(None, None)
-        self.assertEqual(res, {'text': ['bot1', 'bot2']})
+        self.assertEqual(res, {
+            'text': [
+                '2026-11-13 [!] 127.0.0.1 bot1',
+                '2026-11-13 [>] 127.0.0.2 bot2',
+            ],
+        })
+
+    def test_get_bots_skips_malformed_and_keeps_first_announcement(self):
+        self.plugin.sc.getPosts.return_value = [{
+            'text': 'not an announcement',
+            'sent': '2026-11-13T10:00:00Z',
+        }, {
+            'text': 'Hello! IP: 127.0.0.1. Commands [!]. '
+                    'Name: "bot1". Backend: TestBackend',
+            'sent': '2026-11-13T10:00:00Z',
+        }, {
+            'text': 'Hello! IP: 127.0.0.2. Commands [>]. '
+                    'Name: "bot1". Backend: TestBackend',
+            'sent': '2026-11-14T10:00:00Z',
+        }]
+
+        self.assertEqual(
+            self.plugin.getBots('test-channel'),
+            ['2026-11-13 [!] 127.0.0.1 bot1'],
+        )
 
     def test_manage_posts_safely_handles_exceptions(self):
         # Force setPosts to raise an exception

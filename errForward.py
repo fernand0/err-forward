@@ -1035,7 +1035,7 @@ class ErrForward(BotPlugin):
         if hasattr(self, 'sc') and self.sc:
             chan = self.sc.getChannel()
             try:
-                list_bots = self.sc.getBots(chan) or []
+                list_bots = self.getBots(chan) or []
             except Exception as e:
                 self.log.error(f"Failed to get bots for broadcast: {e}")
                 list_bots = []
@@ -1761,7 +1761,7 @@ class ErrForward(BotPlugin):
             res = {'text': ['ErrForward is not configured.']}
         else:
             try:
-                bots = self.sc.getBots(chan) or []
+                bots = self.getBots(chan) or []
                 res = {'text': bots}
             except Exception as e:
                 res = {'text': [f"Error listing bots: {e}"]}
