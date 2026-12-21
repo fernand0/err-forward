@@ -1881,5 +1881,100 @@ class TestErrForward(unittest.TestCase):
             deleted = self.plugin._cleanup_own_startup_posts()
             self.assertEqual(deleted, 1)
 
+    def test_activate_rejects_social_client_missing_required_methods(self):
+        class IncompleteSocialClient:
+            def setUrl(self, url):
+                pass
+
+            def setClient(self, client):
+                pass
+
+            def setChannel(self, channel):
+                pass
+
+            def getChannel(self):
+                return 'general'
+
+            def setPosts(self):
+                pass
+
+            def getPosts(self):
+                return []
+
+            def publishPost(self, text, reply='', chan=''):
+                pass
+
+        plugin = ErrForward(self.bot)
+        plugin.config = {'channel': 'general', 'module': 'moduleSlack', 'bot_id': 'bot1'}
+        plugin.start_poller = MagicMock()
+        plugin.log.error = MagicMock()
+        plugin.log.warning = MagicMock()
+        fake_mod = type('FakeMod', (), {'moduleSlack': IncompleteSocialClient})
+
+        with patch('errForward.importlib.import_module', return_value=fake_mod):
+            plugin.activate()
+
+        self.assertIsNone(plugin.sc)
+        plugin.start_poller.assert_not_called()
+        self.assertTrue(any(
+            'missing required social client methods' in call.args[0]
+            and 'deletePostId' in call.args[0]
+            for call in plugin.log.error.call_args_list
+        ))
+        self.assertTrue(any(
+            'invalid_social_module' in call.args[0]
+            for call in plugin.log.warning.call_args_list
+        ))
+
+    def test_activate_accepts_social_client_with_required_methods(self):
+        class CompleteSocialClient:
+            def __init__(self):
+                self.channel = None
+                self.posts = []
+                self.url_arg = None
+                self.client_arg = None
+
+            def setUrl(self, url):
+                self.url_arg = url
+
+            def setClient(self, client):
+                self.client_arg = client
+
+            def setChannel(self, channel):
+                self.channel = channel
+
+            def getChannel(self):
+                return self.channel
+
+            def setPosts(self):
+                pass
+
+            def getPosts(self):
+                return self.posts
+
+            def publishPost(self, text, reply='', chan=''):
+                self.posts.append({'ts': '1', 'text': text})
+
+            def deletePostId(self, post_id):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            plugin = ErrForward(self.bot)
+            plugin.config = {
+                'channel': 'general',
+                'module': 'moduleSlack',
+                'bot_id': 'bot1',
+                'priv_key_path': os.path.join(directory, 'bot1_key.pem'),
+            }
+            plugin.start_poller = MagicMock()
+            fake_mod = type('FakeMod', (), {'moduleSlack': CompleteSocialClient})
+
+            with patch('errForward.importlib.import_module', return_value=fake_mod):
+                plugin.activate()
+
+            self.assertIsInstance(plugin.sc, CompleteSocialClient)
+            self.assertEqual(plugin.sc.getChannel(), 'general')
+            plugin.start_poller.assert_called_once_with(60, plugin.manage_posts)
+
 if __name__ == '__main__':
     unittest.main()

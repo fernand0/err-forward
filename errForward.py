@@ -40,6 +40,17 @@ MODULE_ID_MAP = {
     'moduleTwitter': 'id_str',
 }
 
+REQUIRED_SOCIAL_METHODS = (
+    'setUrl',
+    'setClient',
+    'setChannel',
+    'getChannel',
+    'setPosts',
+    'getPosts',
+    'publishPost',
+    'deletePostId',
+)
+
 # Maximum message length for platforms like Slack
 MAX_MESSAGE_LENGTH = 3800  # Slightly less than 4000 to allow for JSON overhead
 
@@ -598,10 +609,26 @@ class ErrForward(BotPlugin):
                 mod = importlib.import_module(my_soc_module)
                 cls = getattr(mod, my_module)
                 site = cls()
-                site.setUrl(my_module)
-                site.setClient(my_module)
-                self.sc = site
-                loaded = True
+                missing_methods = [
+                    method_name
+                    for method_name in REQUIRED_SOCIAL_METHODS
+                    if not callable(getattr(site, method_name, None))
+                ]
+                if missing_methods:
+                    self.log.error(
+                        f"Module {my_module} is missing required social client methods: "
+                        f"{', '.join(missing_methods)}"
+                    )
+                    self._log_security_event(
+                        'invalid_social_module',
+                        module=my_module,
+                        missing_methods=missing_methods,
+                    )
+                else:
+                    site.setUrl(my_module)
+                    site.setClient(my_module)
+                    self.sc = site
+                    loaded = True
             except (ImportError, AttributeError, Exception) as e:
                 self.log.error(f"Failed to load module {my_module}: {e}")
 
