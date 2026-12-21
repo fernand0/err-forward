@@ -8,6 +8,7 @@ import json
 
 import os
 import pwd
+import re
 import socket
 import time
 import urllib.parse
@@ -1752,52 +1753,59 @@ class ErrForward(BotPlugin):
 
     def getBots(self, channel="tavern-of-the-bots"):
         # FIXME: this does not belong here
-        if not self.sc.posts:
-            oldChan = self.sc.getChannel()
-            self.sc.setChannel(channel)
-            self.sc.setPosts()
-            self.sc.channel = oldChan
-        msgs = {}
-        theBots = []
-        for msg in self.sc.getPosts():
-            if msg["text"].find("Bot") >= 0:
-                posN = msg["text"].find("Bot ") + 4
-                posFN = msg["text"].find("'", posN+1)
-                name = msg["text"][posN + 1 : posFN]
-                posC = msg["text"].find("[")
-                command = msg["text"][posC + 1 : posC + 2]
-                # posN = msg["text"].find("Name:") + 6
-                # posFN = msg["text"].find('"', posN)
-                # posI = msg["text"].find("IP:") + 4
-                # posFI = msg["text"].find(" ", posI + 1) - 1
-                # posC = msg["text"].find("[")
-                # name = msg["text"][posN:posFN]
-                # ip = msg["text"][posI:posFI]
-                # command = msg["text"][posC + 1 : posC + 2]
-                # if name not in msgs:
-                #     theTime = "%d-%d-%d" % time.localtime(float(msg["ts"]))[:3]
-                #     msgs[name] = (ip, command, theTime)
-                theBots.append(f"[{command}] {name}")
-        #for name in msgs:
-        #    a, b, c = msgs[name]
-        #    theBots.append("{2} [{1}] {0} {3}".format(a, b, c, name))
+        if not getattr(self, 'sc', None):
+            return []
 
-        return theBots
+        if not getattr(self.sc, 'posts', None):
+            old_chan = self.sc.getChannel()
+            try:
+                self.sc.setChannel(channel)
+                self.sc.setPosts()
+            finally:
+                self.sc.channel = old_chan
 
+        bots = {}
+        for msg in self.sc.getPosts() or []:
+            text = msg.get('text', '') if isinstance(msg, dict) else ''
+            if not isinstance(text, str):
+                continue
+
+            if text.lstrip().startswith('{'):
+                try:
+                    envelope = json.loads(text)
+                except ValueError:
+                    envelope = None
+                if isinstance(envelope, dict):
+                    msg_type = envelope.get('typ') or envelope.get('type')
+                    if msg_type and msg_type != 'Msg':
+                        continue
+                    args = envelope.get('args', '')
+                    if isinstance(args, str):
+                        text = args
+
+            match = re.search(
+                r"Bot\s+'([^']+)'\s+online\..*?Commands\s+\[([^\]]+)\]",
+                text,
+            )
+            if not match:
+                continue
+
+            name = match.group(1)
+            command = match.group(2)[:1]
+            if name and command and name not in bots:
+                bots[name] = command
+
+        return [f"[{command}] {name}" for name, command in bots.items()]
 
     @botcmd(name='listB', template='monospace')
     def list_bots_cmd(self, mess, args):
         """
         List bots connected to the Slack channel
         """
-        res = None
-        self.log.info(f"1.")
-        chan = self.sc.getChannel() if hasattr(self, 'sc') and self.sc else None
-        self.log.info(f"2.")
         if not hasattr(self, 'sc') or not self.sc:
             res = "ErrForward is not configured."
         else:
-            bots = None
+            chan = self.sc.getChannel()
             try:
                 bots = self.getBots(chan) or []
                 res = '\n'.join(bots)
@@ -1807,8 +1815,7 @@ class ErrForward(BotPlugin):
 
     def errforward_listb(self, mess, args):
         """Legacy Python API wrapper; not registered as a second bot command."""
-        res = self.list_bots_cmd(mess, args)
-        yield res['text']
+        return '\n'.join(self.list_bots_cmd(mess, args))
 
     # Legacy CamelCase aliases for backwards compatibility
     prepareMessage = prepare_message

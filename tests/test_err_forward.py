@@ -653,49 +653,57 @@ class TestErrForward(unittest.TestCase):
         self.assertEqual(forwarded['exec_as'], 'guest')
 
         # Broadcast with *
+        self.plugin.sc.publishPost.reset_mock()
         self.plugin.sc.getPosts.return_value = [{
-            'text': 'Hello! IP: 127.0.0.1. Commands [!]. '
-                    'Name: "bot1". Backend: TestBackend',
+            'text': "Bot 'bot1' online. Commands [!].",
             'sent': '2026-11-13T10:00:00Z',
         }]
         res = self.plugin.forwardCommand(msg, '*status')
         self.assertIn("Broadcasted 'status'", res)
+        self.plugin.sc.publishPost.assert_called_once()
+        broadcasted = json.loads(self.plugin.sc.publishPost.call_args.args[0])
+        self.assertEqual(broadcasted['cmd'], '!status')
 
     def test_errforward_listb_without_end_artifact(self):
         self.plugin.sc.getPosts.return_value = [{
-            'text': 'Hello! IP: 127.0.0.1. Commands [!]. '
-                    'Name: "bot1". Backend: TestBackend',
+            'text': "Bot 'bot1' online. Commands [!].",
             'sent': '2026-11-13T10:00:00Z',
         }, {
-            'text': 'Hello! IP: 127.0.0.2. Commands [>]. '
-                    'Name: "bot2". Backend: TestBackend',
+            'text': json.dumps({
+                'typ': 'Msg',
+                'args': "Bot 'bot2' online. IP: 127.0.0.2. Commands [>].",
+            }),
             'sent': '2026-11-13T10:00:00Z',
         }]
         res = self.plugin.errforward_listb(None, None)
-        self.assertEqual(res, {
-            'text': [
-                '2026-11-13 [!] 127.0.0.1 bot1',
-                '2026-11-13 [>] 127.0.0.2 bot2',
-            ],
-        })
+        self.assertEqual(res, '[!] bot1\n[>] bot2')
+        self.assertEqual(
+            list(self.plugin.list_bots_cmd(None, None)),
+            ['[!] bot1\n[>] bot2'],
+        )
 
     def test_get_bots_skips_malformed_and_keeps_first_announcement(self):
         self.plugin.sc.getPosts.return_value = [{
             'text': 'not an announcement',
             'sent': '2026-11-13T10:00:00Z',
         }, {
-            'text': 'Hello! IP: 127.0.0.1. Commands [!]. '
-                    'Name: "bot1". Backend: TestBackend',
+            'text': json.dumps({
+                'typ': 'Cmd',
+                'cmd': '!echo',
+                'args': "Bot 'fake' online. Commands [!].",
+            }),
             'sent': '2026-11-13T10:00:00Z',
         }, {
-            'text': 'Hello! IP: 127.0.0.2. Commands [>]. '
-                    'Name: "bot1". Backend: TestBackend',
+            'text': "Bot 'bot1' online. Commands [!].",
+            'sent': '2026-11-13T10:00:00Z',
+        }, {
+            'text': "Bot 'bot1' online. IP: 127.0.0.2. Commands [>].",
             'sent': '2026-11-14T10:00:00Z',
         }]
 
         self.assertEqual(
             self.plugin.getBots('test-channel'),
-            ['2026-11-13 [!] 127.0.0.1 bot1'],
+            ['[!] bot1'],
         )
 
     def test_manage_posts_safely_handles_exceptions(self):
