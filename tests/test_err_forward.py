@@ -901,7 +901,7 @@ class TestErrForward(unittest.TestCase):
         }]
 
         self.assertEqual(
-            self.plugin.getBots('test-channel'),
+            self.plugin.getBots(),
             ['[!] bot1'],
         )
 

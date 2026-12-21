@@ -1154,7 +1154,7 @@ class ErrForward(BotPlugin):
         if hasattr(self, 'sc') and self.sc:
             chan = self._sc_call('getChannel')
             try:
-                list_bots = self.getBots(chan) or []
+                list_bots = self.getBots() or []
             except Exception as e:
                 self.log.error(f"Failed to get bots for broadcast: {e}")
                 list_bots = []
@@ -2000,19 +2000,14 @@ class ErrForward(BotPlugin):
         """
         return self.forward_command(mess, args)
 
-    def getBots(self, channel="tavern-of-the-bots"):
+    def getBots(self):
         # FIXME: this does not belong here
         if not getattr(self, 'sc', None):
             return []
 
         with self._sc_lock:
             if not getattr(self.sc, 'posts', None):
-                old_chan = self.sc.getChannel()
-                try:
-                    self.sc.setChannel(channel)
-                    self.sc.setPosts()
-                finally:
-                    self.sc.channel = old_chan
+                self.sc.setPosts()
             posts = self.sc.getPosts() or []
 
         bots = {}
@@ -2056,9 +2051,8 @@ class ErrForward(BotPlugin):
         if not hasattr(self, 'sc') or not self.sc:
             res = "ErrForward is not configured."
         else:
-            chan = self._sc_call('getChannel')
             try:
-                bots = self.getBots(chan) or []
+                bots = self.getBots() or []
                 res = '\n'.join(bots)
             except Exception as e:
                 res = f"Error listing bots: {e}"
