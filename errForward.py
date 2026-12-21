@@ -1181,8 +1181,17 @@ class ErrForward(BotPlugin):
                     payload['reply_to'] = reply_to
                     payload['exec_as'] = 'guest'
                     payload['req_id'] = uuid.uuid4().hex
+                    self._register_pending_request(
+                        payload['req_id'],
+                        reply_to,
+                        peer_id=bot.split('] ', 1)[-1],
+                    )
                     msg_j = self._prepare_peer_message(payload)
-                    self.sc.publishPost(msg_j, '', chan)
+                    try:
+                        self.sc.publishPost(msg_j, '', chan)
+                    except Exception:
+                        self._remove_pending_request(payload['req_id'])
+                        raise
                 except Exception as e:
                     self.log.error(f"Failed to broadcast to bot {bot}: {e}")
         else:
@@ -1425,6 +1434,55 @@ class ErrForward(BotPlugin):
 
         self.log.info(f"Start manage reply ({msg})")
         if isinstance(msg_e, dict):
+            req_id = msg_e.get('req_id')
+            if req_id:
+                pending = self._get_pending_request(req_id)
+                expected_peer = pending.get('peer_id') if pending else ''
+                actual_peer = self._normalize_sender(msg_e.get('sender') or '')
+                if (
+                    not pending
+                    or (expected_peer and actual_peer != expected_peer)
+                ):
+                    self._log_security_event(
+                        'reply_rejected',
+                        reason='unknown_or_unexpected_req_id',
+                        req_id=req_id,
+                        sender=actual_peer,
+                        post_id=msg.get(self.id_post) if isinstance(msg, dict) else None,
+                    )
+                    try:
+                        if isinstance(msg, dict) and self.id_post in msg:
+                            self.sc.deletePostId(msg[self.id_post])
+                    except Exception as e:
+                        self.log.error(f"Failed to delete rejected reply post: {e}")
+                    return None
+
+                raw_args = msg_e.get('args', '')
+                replies = urllib.parse.unquote(raw_args) if raw_args else ""
+                msg_to = None
+                try:
+                    msg_to = self._bot.build_identifier(pending['recipient'])
+                except Exception:
+                    pass
+
+                try:
+                    if isinstance(msg, dict) and self.id_post in msg:
+                        self.sc.deletePostId(msg[self.id_post])
+                except Exception as e:
+                    self.log.error(f"Failed to delete reply post: {e}")
+
+                replies = replies.replace('_', r'\_')
+                if msg_to and replies:
+                    self.send(msg_to, replies)
+                else:
+                    self._log_security_event(
+                        'reply_rejected',
+                        reason='stored_recipient_invalid',
+                        req_id=req_id,
+                    )
+                self._record_answered_req_id(req_id)
+                return None
+
             if msg_e.get('userHost'):
                 msg_e['userHost'] = self._normalize_user_host(msg_e['userHost'])
 
@@ -1478,9 +1536,6 @@ class ErrForward(BotPlugin):
                 else:
                     self.log.warning(f"No recipient found for reply: {replies}")
 
-                req_id = msg_e.get('req_id')
-                if req_id:
-                    self._record_answered_req_id(req_id)
         return None
 
     def _normalize_user_host(self, host: str, keep_protocol: bool = False) -> str:
@@ -1586,6 +1641,72 @@ class ErrForward(BotPlugin):
         answered[str(req_id)] = now + self._get_replay_window('Rep')
         self._save_replay_map('_answered_req_ids', 'answered_req_ids', answered)
 
+    def _load_pending_requests(self, now=None):
+        """Load and prune locally-created request routing records."""
+        now = time.time() if now is None else now
+        pending = getattr(self, '_pending_requests', None)
+        if pending is None:
+            pending = {}
+            if self._storage_available():
+                try:
+                    stored = self.get('pending_requests')
+                    if isinstance(stored, dict):
+                        pending = dict(stored)
+                except Exception:
+                    pending = {}
+
+        expired = [
+            req_id for req_id, record in pending.items()
+            if (
+                not isinstance(record, dict)
+                or not isinstance(record.get('expires_at'), (int, float))
+                or record['expires_at'] <= now
+                or not isinstance(record.get('recipient'), str)
+                or not record['recipient']
+            )
+        ]
+        for req_id in expired:
+            pending.pop(req_id, None)
+        self._save_pending_requests(pending)
+        return pending
+
+    def _save_pending_requests(self, pending):
+        self._pending_requests = pending
+        if self._storage_available():
+            try:
+                self['pending_requests'] = dict(pending)
+            except Exception as e:
+                self.log.debug(f"Failed to persist pending_requests: {e}")
+
+    def _register_pending_request(self, req_id, recipient, peer_id=None):
+        if not req_id or not recipient:
+            return False
+        now = time.time()
+        pending = self._load_pending_requests(now)
+        pending[str(req_id)] = {
+            'recipient': str(recipient),
+            'peer_id': str(peer_id) if peer_id else '',
+            'created_at': now,
+            'expires_at': now + self._get_replay_window('Rep'),
+        }
+        self._save_pending_requests(pending)
+        return True
+
+    def _get_pending_request(self, req_id):
+        if not req_id:
+            return None
+        pending = self._load_pending_requests()
+        record = pending.get(str(req_id))
+        return dict(record) if isinstance(record, dict) else None
+
+    def _remove_pending_request(self, req_id):
+        if not req_id:
+            return
+        pending = self._load_pending_requests()
+        if str(req_id) in pending:
+            pending.pop(str(req_id), None)
+            self._save_pending_requests(pending)
+
     def _check_replay(self, payload, msg_type, enforce_freshness=True, ttl_sec=None):
         """Validate timestamp freshness and single-use nonce for signed messages."""
         if not isinstance(payload, dict):
@@ -1643,7 +1764,12 @@ class ErrForward(BotPlugin):
                 seen[expired_key] = now + self._get_replay_window('Rep')
                 self._save_replay_map('_seen_nonces', 'seen_nonces', seen)
 
-            recipient = msg_e.get('reply_to') or msg_e.get('frm')
+            pending = self._get_pending_request(req_id)
+            recipient = (
+                pending.get('recipient')
+                if pending
+                else msg_e.get('reply_to') or msg_e.get('frm')
+            )
             msg_to = None
             if recipient and recipient != '-':
                 try:
@@ -1658,6 +1784,7 @@ class ErrForward(BotPlugin):
                 except Exception as e:
                     self.log.error(f"Failed to send timeout notice: {e}")
 
+        self._remove_pending_request(req_id)
         self._log_security_event(
             'expired_command_cleaned',
             command=msg_e.get('cmd'),
@@ -1872,12 +1999,17 @@ class ErrForward(BotPlugin):
                     payload['reply_to'] = reply_to
                     payload['exec_as'] = 'guest'
                     payload['req_id'] = uuid.uuid4().hex
-                    msg_e = self._prepare_peer_message(payload)
+                    self._register_pending_request(
+                        payload['req_id'],
+                        reply_to,
+                    )
                     try:
+                        msg_e = self._prepare_peer_message(payload)
                         self.sc.publishPost(msg_e, '', chan)
                         self.log.info(f"End forward {mess}")
                         result = f"Forwarded '{cmd}' to channel {chan}."
                     except Exception as e:
+                        self._remove_pending_request(payload['req_id'])
                         self.log.error(f"Failed to forward command: {e}")
                         result = f"Failed to forward command: {e}"
         return result

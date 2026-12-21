@@ -657,6 +657,51 @@ class TestErrForward(unittest.TestCase):
             for call in self.plugin.log.warning.call_args_list
         ))
 
+    def test_manage_reply_routes_req_id_using_stored_recipient(self):
+        sent_messages = []
+        self.plugin.send = lambda to, text: sent_messages.append((str(to), text))
+        self.plugin._register_pending_request('req-1', '@original:test.org')
+
+        self.plugin.manageReply(
+            'test-channel',
+            {
+                'typ': 'Rep',
+                'req_id': 'req-1',
+                'sender': 'bot2',
+                'userName': 'attacker',
+                'userHost': 'attacker.example',
+                'reply_to': '@attacker:test.org',
+                'frm': '@attacker:test.org',
+                'args': 'Reply',
+            },
+            {'ts': 'reply-req-1'},
+        )
+
+        self.assertEqual(sent_messages, [('@original:test.org', 'Reply')])
+
+    def test_manage_reply_rejects_unknown_req_id(self):
+        sent_messages = []
+        self.plugin.send = lambda to, text: sent_messages.append((str(to), text))
+        self.plugin.log.warning = MagicMock()
+
+        self.plugin.manageReply(
+            'test-channel',
+            {
+                'typ': 'Rep',
+                'req_id': 'unknown',
+                'sender': 'bot2',
+                'reply_to': '@attacker:test.org',
+                'args': 'Reply',
+            },
+            {'ts': 'reply-unknown'},
+        )
+
+        self.assertEqual(sent_messages, [])
+        self.assertTrue(any(
+            'unknown_or_unexpected_req_id' in call.args[0]
+            for call in self.plugin.log.warning.call_args_list
+        ))
+
     def test_manage_reply_accepts_legacy_bot_id_target(self):
         sent_messages = []
         self.plugin.send = lambda to, text: sent_messages.append((to, text))
@@ -1037,6 +1082,10 @@ class TestErrForward(unittest.TestCase):
             priv = self._configure_signing_peer(directory, own_id='bot1')
             sent_messages = []
             self.plugin.send = lambda to, text: sent_messages.append((str(to), text))
+            self.plugin._register_pending_request(
+                'req-answered',
+                '@alice:test.org',
+            )
 
             reply_post = self._sign_with_custom_fields(priv, {
                 'ver': 1,
