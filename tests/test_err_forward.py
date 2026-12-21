@@ -170,7 +170,7 @@ class TestErrForward(unittest.TestCase):
 
     def test_key_announce_verifies_with_announced_key_even_if_stale_key_in_peer_keys(self):
         self.plugin.config['security_level'] = 'permissive'
-        # Stale key in peer_keys for sender 'bot1'
+        # Stale key in peer_keys for peer sender 'bot2'
         stale_priv = serialization.load_pem_private_key(
             self.plugin._load_private_key().private_bytes(
                 encoding=serialization.Encoding.PEM,
@@ -183,9 +183,9 @@ class TestErrForward(unittest.TestCase):
             encoding=serialization.Encoding.Raw,
             format=serialization.PublicFormat.Raw,
         )).decode('ascii')
-        self.plugin._load_peer_keys = MagicMock(return_value={'bot1': stale_pub})
+        self.plugin._load_peer_keys = MagicMock(return_value={'bot2': stale_pub})
 
-        # Sender bot1 rotated its key and sends a KeyAnnounce signed with its new key
+        # Sender bot2 rotated its key and sends a KeyAnnounce signed with its new key
         new_priv = serialization.load_pem_private_key(
             serialization.load_pem_private_key(
                 stale_priv.private_bytes(
@@ -210,7 +210,7 @@ class TestErrForward(unittest.TestCase):
 
         key_announce_payload = {
             'typ': 'KeyAnnounce',
-            'sender': 'bot1',
+            'sender': 'bot2',
             'pubkey': rotated_pub,
             'ver': 1,
             'ts': 1234,
@@ -306,22 +306,29 @@ class TestErrForward(unittest.TestCase):
         # Ensure deletePostId was called
         self.plugin.sc.deletePostId.assert_called_with('1234.5678')
 
-        # Ensure dummy_cmd was invoked
+        # Ensure dummy_cmd was invoked with the neutral proxy identity (not raw frm)
         self.assertEqual(len(received_msg), 1)
         self.assertIsInstance(received_msg[0], Message)
-        self.assertEqual(str(received_msg[0].frm), '@sender:test.org')
+        self.assertEqual(
+            str(received_msg[0].frm),
+            str(self.plugin._build_forward_proxy()),
+        )
         self.assertEqual(received_msg[0].body, '!testcmd hello world')
         self.assertEqual(received_args[0], 'hello world')
 
-        # Ensure a reply post was published
+        # Ensure a reply post was published preserving reply_to routing
         self.plugin.sc.publishPost.assert_called()
         published_args = self.plugin.sc.publishPost.call_args[0]
         reply_data = json.loads(published_args[0])
         self.assertEqual(reply_data['typ'], 'Rep')
+        self.assertEqual(reply_data['reply_to'], '@sender:test.org')
         self.assertEqual(reply_data['cmd'], 'testcmd')
         self.assertIn('sig', reply_data)
         unquoted_reply = urllib.parse.unquote(reply_data['args'])
-        self.assertIn('Hello from @sender:test.org: hello world', unquoted_reply)
+        self.assertIn(
+            f"Hello from {self.plugin._build_forward_proxy()}: hello world",
+            unquoted_reply,
+        )
 
     def test_forward_execute_and_receive_signed_reply_with_encoded_args(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -521,6 +528,41 @@ class TestErrForward(unittest.TestCase):
 
         self.assertEqual(received_senders, [])
         self.plugin.sc.deletePostId.assert_called_once_with('command-with-foreign-sender')
+
+    def test_manage_command_forces_proxy_identity_when_exec_as_omitted(self):
+        received_senders = []
+
+        def admin_only_cmd(mess, args):
+            received_senders.append(str(mess.frm))
+            return 'secret'
+
+        admin_only_cmd._err_command_admin_only = True
+        self.bot.all_commands['secret'] = admin_only_cmd
+        self.plugin.config['forward_permissions'] = {'bot1': ['secret']}
+        self.bot._process_command_filters = MagicMock(
+            side_effect=lambda msg, cmd, args, dry_run=False: (
+                (msg, cmd, args)
+                if str(msg.frm) in self.bot.bot_config.BOT_ADMINS
+                else (None, None, None)
+            )
+        )
+
+        self.plugin.manageCommand(
+            'test-channel',
+            {
+                'typ': 'Cmd',
+                'cmd': '!secret',
+                'args': '',
+                'sender': 'bot1',
+                'frm': '@admin:test.org',
+            },
+            {'ts': 'spoofed-frm-without-exec-as'},
+        )
+
+        self.assertEqual(received_senders, [])
+        checked_msg = self.bot._process_command_filters.call_args.args[0]
+        self.assertEqual(str(checked_msg.frm), str(self.plugin._build_forward_proxy()))
+        self.assertNotIn(str(checked_msg.frm), self.bot.bot_config.BOT_ADMINS)
 
     def test_chained_forward_execution(self):
         """
@@ -1326,6 +1368,136 @@ class TestErrForward(unittest.TestCase):
 
             self.plugin._save_peer_keys.assert_not_called()
 
+    def test_permissive_rejects_stale_and_replayed_key_announce(self):
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
+        old_priv = ed25519.Ed25519PrivateKey.generate()
+        new_priv = ed25519.Ed25519PrivateKey.generate()
+        old_pub = base64.b64encode(old_priv.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )).decode('ascii')
+        new_pub = base64.b64encode(new_priv.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )).decode('ascii')
+
+        with tempfile.TemporaryDirectory() as directory:
+            self._configure_signing_peer(directory, own_id='bot1')
+            self.plugin.config['security_level'] = 'permissive'
+            peer_keys = {'bot2': new_pub}
+            self.plugin._load_peer_keys = MagicMock(side_effect=lambda: dict(peer_keys))
+            self.plugin._save_peer_keys = MagicMock(
+                side_effect=lambda updated: peer_keys.clear() or peer_keys.update(updated)
+            )
+            self.plugin.log.warning = MagicMock()
+
+            stale_old_announce = self._sign_with_custom_fields(old_priv, {
+                'ver': 1,
+                'ts': 100,
+                'nonce': 'old-key-announce',
+                'sender': 'bot2',
+                'typ': 'KeyAnnounce',
+                'pubkey': old_pub,
+            })
+            fresh_announce = self._sign_with_custom_fields(old_priv, {
+                'ver': 1,
+                'ts': 10000,
+                'nonce': 'fresh-key-nonce',
+                'sender': 'bot2',
+                'typ': 'KeyAnnounce',
+                'pubkey': old_pub,
+            })
+            replay_same_nonce_new_key = self._sign_with_custom_fields(new_priv, {
+                'ver': 1,
+                'ts': 10050,
+                'nonce': 'fresh-key-nonce',
+                'sender': 'bot2',
+                'typ': 'KeyAnnounce',
+                'pubkey': new_pub,
+            })
+
+            with patch('errForward.time.time', return_value=10050):
+                # Stale KeyAnnounce must not downgrade bot2 back to old_pub
+                self.plugin.sc.getPosts.return_value = [{'ts': 'k1', 'text': stale_old_announce}]
+                self.plugin.managePosts()
+                self.assertEqual(peer_keys['bot2'], new_pub)
+
+                # Fresh KeyAnnounce updates key and records nonce
+                self.plugin.sc.getPosts.return_value = [{'ts': 'k2', 'text': fresh_announce}]
+                self.plugin.managePosts()
+                self.assertEqual(peer_keys['bot2'], old_pub)
+
+                # Reusing the same nonce for a different key must be rejected
+                self.plugin.sc.getPosts.return_value = [{'ts': 'k3', 'text': replay_same_nonce_new_key}]
+                self.plugin.managePosts()
+                self.assertEqual(peer_keys['bot2'], old_pub)
+
+            self.assertTrue(any(
+                'replay_rejected' in call.args[0] and 'duplicate_nonce' in call.args[0]
+                for call in self.plugin.log.warning.call_args_list
+            ))
+
+    def test_enrollment_rejects_replayed_key_announce_nonce_after_approval(self):
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
+        peer_priv = ed25519.Ed25519PrivateKey.generate()
+        peer_pub = base64.b64encode(peer_priv.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )).decode('ascii')
+
+        with tempfile.TemporaryDirectory() as directory:
+            self._configure_signing_peer(directory, own_id='bot1')
+            self.plugin.config['security_level'] = 'enrollment'
+            candidates = {}
+            self.plugin._load_peer_keys = MagicMock(return_value={})
+            self.plugin._load_peer_key_candidates = MagicMock(
+                side_effect=lambda: dict(candidates)
+            )
+            self.plugin._save_peer_key_candidates = MagicMock(
+                side_effect=lambda updated: candidates.clear() or candidates.update(updated)
+            )
+
+            announce = self._sign_with_custom_fields(peer_priv, {
+                'ver': 1,
+                'ts': 1000,
+                'nonce': 'enroll-nonce-1',
+                'sender': 'bot2',
+                'typ': 'KeyAnnounce',
+                'pubkey': peer_pub,
+            })
+
+            with patch('errForward.time.time', return_value=1010):
+                self.plugin.sc.getPosts.return_value = [{'ts': 'e1', 'text': announce}]
+                self.plugin.managePosts()
+                self.assertEqual(candidates.get('bot2'), peer_pub)
+
+                # Simulate admin removing/approving candidate, then replay of same KeyAnnounce
+                candidates.clear()
+                self.plugin.managePosts()
+                self.assertNotIn('bot2', candidates)
+
+    def test_self_signed_key_announce_cannot_spoof_own_bot_id(self):
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
+        attacker_priv = ed25519.Ed25519PrivateKey.generate()
+        attacker_pub = base64.b64encode(attacker_priv.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )).decode('ascii')
+
+        with tempfile.TemporaryDirectory() as directory:
+            self._configure_signing_peer(directory, own_id='bot1')
+            self.plugin.config['security_level'] = 'permissive'
+            spoofed = self._sign_with_custom_fields(attacker_priv, {
+                'ver': 1,
+                'ts': 1000,
+                'nonce': 'spoof-own',
+                'sender': 'bot1',
+                'typ': 'KeyAnnounce',
+                'pubkey': attacker_pub,
+            })
+            _, verified, is_signed = self.plugin._try_verify_envelope(spoofed)
+            self.assertTrue(is_signed)
+            self.assertFalse(verified)
+
     def test_check_configuration_validates(self):
         full_cfg = self.plugin.get_configuration_template()
         self.assertIn('module', full_cfg)
@@ -1591,83 +1763,100 @@ class TestErrForward(unittest.TestCase):
         self.assertEqual(norm('<http://example.com|example.com>', keep_protocol=True), 'example.com')
 
     def test_cleanup_own_startup_posts_deletes_only_own_startup_and_key_announce(self):
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
         self.plugin.user_name = 'alice'
         self.plugin.user_host = 'example.org'
         self.plugin.id_post = 'ts'
 
-        own_hello = json.dumps({
-            'typ': 'Msg',
-            'userName': 'alice',
-            'userHost': '<http://example.org|example.org>',
-            'args': 'Hello! IP: 1.2.3.4',
-        })
-        own_signed_msg = json.dumps({
-            'typ': 'Msg',
-            'userName': 'alice',
-            'userHost': 'example.org',
-            'sender': 'bot1',
-            'ver': 1,
-            'ts': 10,
-            'sig': 'dummy',
-        })
-        own_key_announce = json.dumps({
-            'typ': 'KeyAnnounce',
-            'sender': 'bot1',
-            'pubkey': 'abc',
-            'ver': 1,
-            'ts': 10,
-            'sig': 'dummy',
-        })
-        peer_hello = json.dumps({
-            'typ': 'Msg',
-            'userName': 'bob',
-            'userHost': 'other.org',
-            'args': 'Hello! IP: 5.6.7.8',
-        })
-        peer_key_announce = json.dumps({
-            'typ': 'KeyAnnounce',
-            'sender': 'bob::other.org',
-            'pubkey': 'xyz',
-            'ver': 1,
-            'ts': 11,
-            'sig': 'dummy',
-        })
-        pending_cmd = json.dumps({
-            'typ': 'Cmd',
-            'userName': 'alice',
-            'userHost': 'example.org',
-            'cmd': '!status',
-            'args': '',
-        })
-        pending_rep = json.dumps({
-            'typ': 'Rep',
-            'userName': 'alice',
-            'userHost': 'example.org',
-            'args': 'ok',
-        })
-        human_msg = 'just chatting in the channel'
+        with tempfile.TemporaryDirectory() as directory:
+            self._configure_signing_peer(directory, own_id='bot1')
+            peer_priv = ed25519.Ed25519PrivateKey.generate()
 
-        posts = [
-            {'ts': '1', 'text': own_hello},
-            {'ts': '2', 'text': own_signed_msg},
-            {'ts': '3', 'text': own_key_announce},
-            {'ts': '4', 'text': peer_hello},
-            {'ts': '5', 'text': peer_key_announce},
-            {'ts': '6', 'text': pending_cmd},
-            {'ts': '7', 'text': pending_rep},
-            {'ts': '8', 'text': human_msg},
-        ]
+            own_hello_dict = json.loads(self.plugin._sign_envelope({
+                'typ': 'Msg',
+                'userName': 'alice',
+                'userHost': 'example.org',
+                'args': "Bot 'bot1' online. Commands [!].",
+            }))
+            own_hello_dict['userHost'] = '<http://example.org|example.org>'
+            own_hello = json.dumps(own_hello_dict)
+            own_signed_msg = self.plugin._sign_envelope({
+                'typ': 'Msg',
+                'userName': 'alice',
+                'userHost': 'example.org',
+            })
+            own_key_announce = self.plugin._sign_envelope({
+                'typ': 'KeyAnnounce',
+                'pubkey': 'abc',
+            })
+            forged_unsigned_hello = json.dumps({
+                'typ': 'Msg',
+                'userName': 'alice',
+                'userHost': 'example.org',
+                'sender': 'bot1',
+                'args': "Bot 'bot1' online. Commands [!].",
+            })
+            forged_bad_sig_key_announce = self._sign_with_custom_fields(peer_priv, {
+                'typ': 'KeyAnnounce',
+                'sender': 'bot1',
+                'pubkey': 'forged',
+                'ver': 1,
+                'ts': 10,
+                'nonce': 'forged-1',
+            })
+            peer_hello = json.dumps({
+                'typ': 'Msg',
+                'userName': 'bob',
+                'userHost': 'other.org',
+                'args': "Bot 'bot2' online. Commands [!].",
+            })
+            peer_key_announce = json.dumps({
+                'typ': 'KeyAnnounce',
+                'sender': 'bob::other.org',
+                'pubkey': 'xyz',
+                'ver': 1,
+                'ts': 11,
+                'sig': 'dummy',
+            })
+            pending_cmd = self.plugin._sign_envelope({
+                'typ': 'Cmd',
+                'userName': 'alice',
+                'userHost': 'example.org',
+                'cmd': '!status',
+                'args': '',
+            })
+            pending_rep = self.plugin._sign_envelope({
+                'typ': 'Rep',
+                'userName': 'alice',
+                'userHost': 'example.org',
+                'args': 'ok',
+            })
+            human_msg = 'just chatting in the channel'
 
-        self.plugin.sc = MagicMock()
-        self.plugin.sc.getPosts.return_value = posts
+            posts = [
+                {'ts': '1', 'text': own_hello},
+                {'ts': '2', 'text': own_signed_msg},
+                {'ts': '3', 'text': own_key_announce},
+                {'ts': '4', 'text': peer_hello},
+                {'ts': '5', 'text': peer_key_announce},
+                {'ts': '6', 'text': pending_cmd},
+                {'ts': '7', 'text': pending_rep},
+                {'ts': '8', 'text': human_msg},
+                {'ts': '9', 'text': forged_unsigned_hello},
+                {'ts': '10', 'text': forged_bad_sig_key_announce},
+            ]
 
-        deleted = self.plugin._cleanup_own_startup_posts()
+            self.plugin.sc = MagicMock()
+            self.plugin.sc.getPosts.return_value = posts
 
-        self.assertEqual(deleted, 3)
-        self.assertEqual(
-            [call.args[0] for call in self.plugin.sc.deletePostId.call_args_list],
-            ['1', '2', '3'],
-        )
+            deleted = self.plugin._cleanup_own_startup_posts()
+
+            self.assertEqual(deleted, 3)
+            self.assertEqual(
+                [call.args[0] for call in self.plugin.sc.deletePostId.call_args_list],
+                ['1', '2', '3'],
+            )
 
     def test_cleanup_own_startup_posts_handles_errors_gracefully(self):
         self.plugin.user_name = 'alice'
@@ -1676,18 +1865,21 @@ class TestErrForward(unittest.TestCase):
         self.plugin.sc = MagicMock()
         self.plugin.sc.setPosts.side_effect = RuntimeError('network error')
 
-        deleted = self.plugin._cleanup_own_startup_posts()
-        self.assertEqual(deleted, 0)
+        with tempfile.TemporaryDirectory() as directory:
+            self._configure_signing_peer(directory, own_id='bot1')
 
-        self.plugin.sc.setPosts.side_effect = None
-        self.plugin.sc.getPosts.return_value = [
-            {'ts': '1', 'text': json.dumps({'typ': 'Msg', 'userName': 'alice', 'userHost': 'example.org', 'args': 'Hello!'})},
-            {'ts': '2', 'text': json.dumps({'typ': 'KeyAnnounce', 'sender': 'bot1', 'pubkey': 'abc', 'ver': 1, 'ts': 1, 'sig': 's'})},
-        ]
-        self.plugin.sc.deletePostId.side_effect = [RuntimeError('rate limit'), None]
+            deleted = self.plugin._cleanup_own_startup_posts()
+            self.assertEqual(deleted, 0)
 
-        deleted = self.plugin._cleanup_own_startup_posts()
-        self.assertEqual(deleted, 1)
+            self.plugin.sc.setPosts.side_effect = None
+            self.plugin.sc.getPosts.return_value = [
+                {'ts': '1', 'text': self.plugin._sign_envelope({'typ': 'Msg', 'userName': 'alice', 'userHost': 'example.org', 'args': "Bot 'bot1' online."})},
+                {'ts': '2', 'text': self.plugin._sign_envelope({'typ': 'KeyAnnounce', 'pubkey': 'abc'})},
+            ]
+            self.plugin.sc.deletePostId.side_effect = [RuntimeError('rate limit'), None]
+
+            deleted = self.plugin._cleanup_own_startup_posts()
+            self.assertEqual(deleted, 1)
 
 if __name__ == '__main__':
     unittest.main()

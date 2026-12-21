@@ -232,6 +232,32 @@ class ErrForward(BotPlugin):
             payload['userHost'] = self._normalize_user_host(payload['userHost'])
         return payload, sender
 
+    @staticmethod
+    def _candidate_pubkey(candidate):
+        return candidate.get('pubkey') if isinstance(candidate, dict) else candidate
+
+    def _check_key_announce_replay(
+        self, payload, sender, enforce_freshness=True, post_id=None
+    ):
+        """Run replay checks for KeyAnnounce and log structured rejections."""
+        ttl_sec = (
+            None
+            if enforce_freshness
+            else max(self._get_replay_window('Rep'), 86400)
+        )
+        replay_ok, replay_reason = self._check_replay(
+            payload,
+            'KeyAnnounce',
+            enforce_freshness=enforce_freshness,
+            ttl_sec=ttl_sec,
+        )
+        if not replay_ok:
+            fields = {'reason': replay_reason, 'typ': 'KeyAnnounce', 'sender': sender}
+            if post_id is not None:
+                fields['post_id'] = post_id
+            self._log_security_event('replay_rejected', **fields)
+        return replay_ok
+
     def _capture_key_announce_candidate(self, envelope_str):
         """Capture a valid self-signed key announcement without trusting it."""
         if self._get_security_level() != 'enrollment':
@@ -250,6 +276,10 @@ class ErrForward(BotPlugin):
             if sender == self._get_bot_id():
                 return False
             pubkey = envelope['pubkey']
+            candidates = self._load_peer_key_candidates()
+            if self._candidate_pubkey(candidates.get(sender)) == pubkey:
+                return False
+
             signature = base64.b64decode(envelope['sig'], validate=True)
             previous_signature = signed_message.pop('prev_sig', None)
             public_key = ed25519.Ed25519PublicKey.from_public_bytes(
@@ -275,13 +305,16 @@ class ErrForward(BotPlugin):
                     base64.b64decode(previous_signature, validate=True),
                     payload_json,
                 )
+            if not self._check_key_announce_replay(
+                signed_message, sender, enforce_freshness=False
+            ):
+                return False
         except (TypeError, ValueError, KeyError, json.JSONDecodeError):
             return False
         except Exception as e:
             self.log.debug(f"Failed to validate key candidate: {type(e).__name__}: {e}")
             return False
 
-        candidates = self._load_peer_key_candidates()
         if existing_key and existing_key != pubkey:
             candidates[sender] = {
                 'pubkey': pubkey,
@@ -399,7 +432,9 @@ class ErrForward(BotPlugin):
                     peer_keys = self._load_peer_keys()
                     own_bot_id = self._normalize_sender(self._get_bot_id() or '')
                     security_level = self._get_security_level()
-                    if (
+                    if sender == own_bot_id:
+                        pub_b64 = self._get_own_public_key_b64() or peer_keys.get(sender)
+                    elif (
                         payload.get('typ') == 'KeyAnnounce'
                         and payload.get('pubkey')
                         and (
@@ -408,8 +443,6 @@ class ErrForward(BotPlugin):
                         )
                     ):
                         pub_b64 = payload.get('pubkey')
-                    elif sender == own_bot_id:
-                        pub_b64 = self._get_own_public_key_b64() or peer_keys.get(sender)
                     else:
                         pub_b64 = peer_keys.get(sender)
                     self.log.debug(f"Pub: {pub_b64}")
@@ -465,26 +498,17 @@ class ErrForward(BotPlugin):
                 if not raw_text:
                     continue
 
-                payload, _, is_signed = self._try_verify_envelope(raw_text)
-                msg_e = payload if is_signed else self.extract_args(msg)
-                if not isinstance(msg_e, dict):
+                payload, verified, _ = self._try_verify_envelope(raw_text)
+                if not verified or not isinstance(payload, dict):
                     continue
+                msg_e = payload
 
                 msg_type = msg_e.get('typ') or msg_e.get('type')
                 if msg_type not in ('Msg', 'KeyAnnounce'):
                     continue
 
                 sender = self._normalize_sender(msg_e.get('sender') or '')
-                user_host = self._normalize_user_host(msg_e['userHost']) if msg_e.get('userHost') else ''
-                is_own_sender = bool(bot_id and sender == bot_id)
-                is_own_identity = bool(
-                    self.user_name
-                    and self.user_host
-                    and msg_e.get('userName') == self.user_name
-                    and user_host == self.user_host
-                )
-
-                if is_own_sender or is_own_identity:
+                if bot_id and sender == bot_id:
                     try:
                         self.sc.deletePostId(msg[self.id_post])
                         deleted += 1
@@ -1094,26 +1118,15 @@ class ErrForward(BotPlugin):
         if prefix == bot_prefix:
             self.log.info(f"Command '{cmd_name}' it's for me")
             reply_to = msg_e.get('reply_to') or msg_e.get('frm') or ''
-            if msg_e.get('exec_as'):
-                sender = self._build_forward_proxy()
-            else:
-                sender_str = msg_e.get('frm')
-                try:
-                    sender = (
-                        self._bot.build_identifier(sender_str)
-                        if sender_str and sender_str != '-'
-                        else None
-                    )
-                except Exception:
-                    sender = None
-
-            if sender is None:
+            sender = self._build_forward_proxy()
+            sender_str = msg_e.get('frm')
+            if not msg_e.get('exec_as') or not sender_str or sender_str == '-':
                 self._log_security_event(
                     'command_sender_substituted',
-                    reason='missing_or_invalid_sender',
+                    reason='missing_or_untrusted_sender',
                     command=cmd_name,
                     post_id=msg.get(self.id_post) if isinstance(msg, dict) else None,
-                    execution_identity='none',
+                    execution_identity=str(sender),
                 )
 
             try:
@@ -1477,8 +1490,8 @@ class ErrForward(BotPlugin):
         answered[str(req_id)] = now + self._get_replay_window('Rep')
         self._save_replay_map('_answered_req_ids', 'answered_req_ids', answered)
 
-    def _check_replay(self, payload, msg_type):
-        """Validate timestamp freshness and single-use nonce for Cmd/Rep messages."""
+    def _check_replay(self, payload, msg_type, enforce_freshness=True, ttl_sec=None):
+        """Validate timestamp freshness and single-use nonce for signed messages."""
         if not isinstance(payload, dict):
             return False, 'invalid_payload'
 
@@ -1488,20 +1501,24 @@ class ErrForward(BotPlugin):
 
         now = time.time()
         window = self._get_replay_window(msg_type)
-        if abs(now - ts) > window:
-            return False, 'stale_timestamp'
+        if enforce_freshness:
+            if abs(now - ts) > window:
+                return False, 'stale_timestamp'
+        elif ts - now > window:
+            return False, 'future_timestamp'
 
         nonce = payload.get('nonce')
         if not isinstance(nonce, str) or not nonce.strip():
             return False, 'missing_nonce'
 
-        sender = payload.get('sender') or ''
+        sender = self._normalize_sender(payload.get('sender') or '')
         seen = self._load_replay_map('_seen_nonces', 'seen_nonces', now)
         cache_key = f"{sender}:{nonce}"
         if cache_key in seen:
             return False, 'duplicate_nonce'
 
-        seen[cache_key] = now + window
+        expiry_window = float(ttl_sec) if ttl_sec else window
+        seen[cache_key] = now + expiry_window
         self._save_replay_map('_seen_nonces', 'seen_nonces', seen)
         return True, None
 
@@ -1591,16 +1608,30 @@ class ErrForward(BotPlugin):
                     if sender and pubkey:
                         keys = self._load_peer_keys()
                         existing_key = keys.get(sender)
-                        if existing_key is None:
-                            if self._get_security_level() == 'strict':
+                        security_level = self._get_security_level()
+                        post_id = msg.get(self.id_post) if isinstance(msg, dict) else None
+                        if existing_key == pubkey:
+                            self.log.debug(
+                                f"Ignoring duplicate key announcement for {sender}"
+                            )
+                        elif existing_key is None:
+                            if security_level == 'strict':
                                 self._log_security_event(
                                     'key_announce_rejected',
                                     sender=sender,
                                     reason='unknown_sender',
                                 )
-                                continue
-                            if self._get_security_level() == 'enrollment':
+                            elif security_level == 'enrollment':
                                 candidates = self._load_peer_key_candidates()
+                                if self._candidate_pubkey(candidates.get(sender)) == pubkey:
+                                    self.log.debug(
+                                        f"Ignoring already-staged key candidate for {sender}"
+                                    )
+                                    continue
+                                if not self._check_key_announce_replay(
+                                    payload, sender, enforce_freshness=False, post_id=post_id
+                                ):
+                                    continue
                                 candidates[sender] = pubkey
                                 self._save_peer_key_candidates(candidates)
                                 self.log.info(
@@ -1608,14 +1639,18 @@ class ErrForward(BotPlugin):
                                     f"(fingerprint={self._key_fingerprint(pubkey)})"
                                 )
                             else:
+                                if not self._check_key_announce_replay(
+                                    payload, sender, enforce_freshness=True, post_id=post_id
+                                ):
+                                    continue
                                 keys[sender] = pubkey
                                 self._save_peer_keys(keys)
                                 self.log.info(f"Stored peer public key for {sender}")
-                        elif existing_key == pubkey:
-                            self.log.debug(
-                                f"Ignoring duplicate key announcement for {sender}"
-                            )
-                        elif self._get_security_level() == 'permissive':
+                        elif security_level == 'permissive':
+                            if not self._check_key_announce_replay(
+                                payload, sender, enforce_freshness=True, post_id=post_id
+                            ):
+                                continue
                             keys[sender] = pubkey
                             self._save_peer_keys(keys)
                             self._log_security_event(
