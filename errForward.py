@@ -10,6 +10,7 @@ import os
 import pwd
 import re
 import socket
+import threading
 import time
 import urllib.parse
 import uuid
@@ -88,6 +89,15 @@ class ErrForward(BotPlugin):
     idPost = 'ts'
     user_name = None
     user_host = None
+
+    def __init__(self, bot):
+        super().__init__(bot)
+        self._sc_lock = threading.RLock()
+
+    def _sc_call(self, method_name, *args):
+        """Call a social client method while holding the shared-client lock."""
+        with self._sc_lock:
+            return getattr(self.sc, method_name)(*args)
 
     def _get_bot_id_path(self):
         """Return the persistent path used for an automatically generated ID."""
@@ -551,8 +561,9 @@ class ErrForward(BotPlugin):
         if hasattr(self, 'sc') and self.sc:
             posts = []
             try:
-                self.sc.setPosts()
-                posts = self.sc.getPosts() or []
+                with self._sc_lock:
+                    self.sc.setPosts()
+                    posts = self.sc.getPosts() or []
             except Exception as e:
                 self.log.error(f"Failed to fetch posts for startup cleanup: {e}")
                 posts = []
@@ -577,7 +588,7 @@ class ErrForward(BotPlugin):
                 sender = self._normalize_sender(msg_e.get('sender') or '')
                 if bot_id and sender == bot_id:
                     try:
-                        self.sc.deletePostId(msg[self.id_post])
+                        self._sc_call('deletePostId', msg[self.id_post])
                         deleted += 1
                     except Exception as e:
                         self.log.error(f"Failed to delete startup post {msg[self.id_post]}: {e}")
@@ -631,7 +642,7 @@ class ErrForward(BotPlugin):
         ]
         for post_body, label in startup_posts:
             try:
-                self.sc.publishPost(post_body, '', chan)
+                self._sc_call('publishPost', post_body, '', chan)
             except Exception as e:
                 self.log.error(f"Failed to publish {label}: {e}")
         return None
@@ -692,13 +703,13 @@ class ErrForward(BotPlugin):
                 chan = str(self.config.get('channel', 'general'))
                 self.channel = chan
                 # self['chan'] = chan
-                self.sc.setChannel(chan)
+                self._sc_call('setChannel', chan)
                 self._cleanup_own_startup_posts()
                 self._publish_startup_posts(chan)
 
                 self.start_poller(60, self.manage_posts)
                 self.log.info("ErrForward has been activated")
-                self.log.info(f"chanAct {self.sc.getChannel()}")
+                self.log.info(f"chanAct {self._sc_call('getChannel')}")
         return None
 
     def get_configuration_template(self):
@@ -1141,7 +1152,7 @@ class ErrForward(BotPlugin):
     def broadcast_command(self, msg, cmd):
         self.log.info("Starting Broadcast")
         if hasattr(self, 'sc') and self.sc:
-            chan = self.sc.getChannel()
+            chan = self._sc_call('getChannel')
             try:
                 list_bots = self.getBots(chan) or []
             except Exception as e:
@@ -1186,9 +1197,9 @@ class ErrForward(BotPlugin):
                         reply_to,
                         peer_id=bot.split('] ', 1)[-1],
                     )
-                    msg_j = self._prepare_peer_message(payload)
                     try:
-                        self.sc.publishPost(msg_j, '', chan)
+                        msg_j = self._prepare_peer_message(payload)
+                        self._sc_call('publishPost', msg_j, '', chan)
                     except Exception:
                         self._remove_pending_request(payload['req_id'])
                         raise
@@ -1204,7 +1215,7 @@ class ErrForward(BotPlugin):
             chan, msg_e, msg = args
         elif len(args) == 2:
             msg_e, msg = args
-            chan = self.sc.getChannel() if hasattr(self, 'sc') and self.sc else None
+            chan = self._sc_call('getChannel') if hasattr(self, 'sc') and self.sc else None
         else:
             return None
 
@@ -1232,7 +1243,7 @@ class ErrForward(BotPlugin):
 
             try:
                 if isinstance(msg, dict) and self.id_post in msg:
-                    self.sc.deletePostId(msg[self.id_post])
+                    self._sc_call('deletePostId', msg[self.id_post])
             except Exception as e:
                 self.log.error(f"Failed to delete command post: {e}")
 
@@ -1379,7 +1390,7 @@ class ErrForward(BotPlugin):
 
                     # Split long replies into chunks
                     txt_chunks = self._split_message(txt_r)
-                    publish_chan = chan or self.sc.getChannel()
+                    publish_chan = chan or self._sc_call('getChannel')
                     for chunk in txt_chunks:
                         reply_payload = self._build_message(
                             typ='Rep',
@@ -1393,7 +1404,7 @@ class ErrForward(BotPlugin):
                         if msg_e.get('req_id'):
                             reply_payload['req_id'] = msg_e['req_id']
                         reply_msg = self._sign_envelope(reply_payload)
-                        self.sc.publishPost(reply_msg, '', publish_chan)
+                        self._sc_call('publishPost', reply_msg, '', publish_chan)
                 except Exception as e:
                     self.log.error(f"Error executing or replying to command {cmd_name}: {e}")
             else:
@@ -1415,10 +1426,11 @@ class ErrForward(BotPlugin):
         if msg_e.get('req_id'):
             reply_payload['req_id'] = msg_e['req_id']
         try:
-            self.sc.publishPost(
+            self._sc_call(
+                'publishPost',
                 self._sign_envelope(reply_payload),
                 '',
-                chan or self.sc.getChannel(),
+                chan or self._sc_call('getChannel'),
             )
         except Exception as e:
             self.log.error(f"Failed to publish command denial: {e}")
@@ -1452,7 +1464,7 @@ class ErrForward(BotPlugin):
                     )
                     try:
                         if isinstance(msg, dict) and self.id_post in msg:
-                            self.sc.deletePostId(msg[self.id_post])
+                            self._sc_call('deletePostId', msg[self.id_post])
                     except Exception as e:
                         self.log.error(f"Failed to delete rejected reply post: {e}")
                     return None
@@ -1467,7 +1479,7 @@ class ErrForward(BotPlugin):
 
                 try:
                     if isinstance(msg, dict) and self.id_post in msg:
-                        self.sc.deletePostId(msg[self.id_post])
+                        self._sc_call('deletePostId', msg[self.id_post])
                 except Exception as e:
                     self.log.error(f"Failed to delete reply post: {e}")
 
@@ -1490,7 +1502,7 @@ class ErrForward(BotPlugin):
             )
             try:
                 if isinstance(msg, dict) and self.id_post in msg:
-                    self.sc.deletePostId(msg[self.id_post])
+                    self._sc_call('deletePostId', msg[self.id_post])
             except Exception as e:
                 self.log.error(f"Failed to delete rejected reply post: {e}")
 
@@ -1701,7 +1713,7 @@ class ErrForward(BotPlugin):
         """Delete an expired command sent by this bot and notify the requester once."""
         if isinstance(msg, dict) and self.id_post in msg:
             try:
-                self.sc.deletePostId(msg[self.id_post])
+                self._sc_call('deletePostId', msg[self.id_post])
             except Exception as e:
                 self.log.error(f"Failed to delete expired command post: {e}")
 
@@ -1761,8 +1773,9 @@ class ErrForward(BotPlugin):
 
         posts = []
         try:
-            self.sc.setPosts()
-            posts = self.sc.getPosts() or []
+            with self._sc_lock:
+                self.sc.setPosts()
+                posts = self.sc.getPosts() or []
         except Exception as e:
             self.log.error(f"Failed to fetch posts: {e}")
             posts = []
@@ -1927,7 +1940,7 @@ class ErrForward(BotPlugin):
                     cmd = args_str
                     new_args = ""
 
-                chan = self.sc.getChannel()
+                chan = self._sc_call('getChannel')
                 if cmd.startswith('*'):
                     new_cmd = cmd[1:]
                     msg = {
@@ -1963,7 +1976,7 @@ class ErrForward(BotPlugin):
                     )
                     try:
                         msg_e = self._prepare_peer_message(payload)
-                        self.sc.publishPost(msg_e, '', chan)
+                        self._sc_call('publishPost', msg_e, '', chan)
                         self.log.info(f"End forward {mess}")
                         result = f"Forwarded '{cmd}' to channel {chan}."
                     except Exception as e:
@@ -1992,16 +2005,18 @@ class ErrForward(BotPlugin):
         if not getattr(self, 'sc', None):
             return []
 
-        if not getattr(self.sc, 'posts', None):
-            old_chan = self.sc.getChannel()
-            try:
-                self.sc.setChannel(channel)
-                self.sc.setPosts()
-            finally:
-                self.sc.channel = old_chan
+        with self._sc_lock:
+            if not getattr(self.sc, 'posts', None):
+                old_chan = self.sc.getChannel()
+                try:
+                    self.sc.setChannel(channel)
+                    self.sc.setPosts()
+                finally:
+                    self.sc.channel = old_chan
+            posts = self.sc.getPosts() or []
 
         bots = {}
-        for msg in self.sc.getPosts() or []:
+        for msg in posts:
             text = msg.get('text', '') if isinstance(msg, dict) else ''
             if not isinstance(text, str):
                 continue
@@ -2041,7 +2056,7 @@ class ErrForward(BotPlugin):
         if not hasattr(self, 'sc') or not self.sc:
             res = "ErrForward is not configured."
         else:
-            chan = self.sc.getChannel()
+            chan = self._sc_call('getChannel')
             try:
                 bots = self.getBots(chan) or []
                 res = '\n'.join(bots)

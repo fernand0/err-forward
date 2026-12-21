@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 import urllib.parse
@@ -52,6 +53,33 @@ class TestErrForward(unittest.TestCase):
         ip = self.plugin.getMyIP()
         self.assertIsInstance(ip, str)
         self.assertTrue(len(ip) > 0)
+
+    def test_social_client_calls_are_serialized(self):
+        state = {'active': 0, 'maximum': 0}
+        state_lock = threading.Lock()
+
+        def publish(*args):
+            with state_lock:
+                state['active'] += 1
+                state['maximum'] = max(state['maximum'], state['active'])
+            time.sleep(0.01)
+            with state_lock:
+                state['active'] -= 1
+
+        self.plugin.sc.publishPost.side_effect = publish
+        threads = [
+            threading.Thread(
+                target=self.plugin._sc_call,
+                args=('publishPost', 'message', '', 'test-channel'),
+            )
+            for _ in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(state['maximum'], 1)
 
     def test_startup_announcement_is_sanitized(self):
         self.plugin.config.update({'bot_id': 'ef-test-id', 'announce_ip': False})
