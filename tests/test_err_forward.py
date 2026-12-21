@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import tempfile
+import time
 import unittest
 import urllib.parse
 from unittest.mock import MagicMock, patch
@@ -693,6 +694,8 @@ class TestErrForward(unittest.TestCase):
         self.assertEqual(forwarded['userHost'], 'testhost')
         self.assertEqual(forwarded['reply_to'], '@alice:test.org')
         self.assertEqual(forwarded['exec_as'], 'guest')
+        self.assertEqual(forwarded['ttl'], 3)
+        self.assertEqual(forwarded['trace'], ['bot1'])
 
         # Broadcast with *
         self.plugin.sc.publishPost.reset_mock()
@@ -705,6 +708,79 @@ class TestErrForward(unittest.TestCase):
         self.plugin.sc.publishPost.assert_called_once()
         broadcasted = json.loads(self.plugin.sc.publishPost.call_args.args[0])
         self.assertEqual(broadcasted['cmd'], '!status')
+        self.assertEqual(broadcasted['ttl'], 3)
+        self.assertEqual(broadcasted['trace'], ['bot1'])
+
+    def test_forward_command_stops_at_hop_limit(self):
+        msg = Message(frm=self.bot.build_identifier('@alice:test.org'))
+        msg.forward_ttl = 1
+        msg.forward_trace = ['bot2']
+
+        result = self.plugin.forwardCommand(msg, '!status')
+
+        self.assertIn('hop limit', result)
+        self.plugin.sc.publishPost.assert_not_called()
+
+    def test_forward_command_decrements_ttl_and_appends_trace(self):
+        msg = Message(frm=self.bot.build_identifier('@alice:test.org'))
+        msg.forward_ttl = 2
+        msg.forward_trace = ['bot2']
+
+        self.plugin.forwardCommand(msg, '!status')
+
+        forwarded = json.loads(self.plugin.sc.publishPost.call_args.args[0])
+        self.assertEqual(forwarded['ttl'], 1)
+        self.assertEqual(forwarded['trace'], ['bot2', 'bot1'])
+
+    def test_validate_forward_route_rejects_missing_metadata(self):
+        valid, reason = self.plugin._validate_forward_route({
+            'sender': 'bot2',
+            'typ': 'Cmd',
+            'cmd': '!status',
+        })
+
+        self.assertFalse(valid)
+        self.assertEqual(reason, 'invalid_routing_metadata')
+
+    def test_manage_posts_rejects_forwarding_loop(self):
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
+        peer_priv = ed25519.Ed25519PrivateKey.generate()
+        peer_pub = base64.b64encode(
+            peer_priv.public_key().public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw,
+            )
+        ).decode('ascii')
+
+        with tempfile.TemporaryDirectory() as directory:
+            self._configure_signing_peer(
+                directory,
+                own_id='bot1',
+                peer_keys={'bot2': peer_pub},
+            )
+            self.plugin.manage_command = MagicMock()
+            looped_cmd = self._sign_with_custom_fields(peer_priv, {
+                'ver': 1,
+                'ts': int(time.time()),
+                'nonce': 'looped-command',
+                'sender': 'bot2',
+                'typ': 'Cmd',
+                'cmd': '!status',
+                'args': '',
+                'trace': ['bot2', 'bot1'],
+                'ttl': 2,
+            })
+            self.plugin.sc.getPosts.return_value = [{'ts': 'loop', 'text': looped_cmd}]
+
+            self.plugin.managePosts()
+
+            self.plugin.manage_command.assert_not_called()
+            self.assertTrue(any(
+                'forwarding_rejected' in call.args[0]
+                and 'forwarding_loop' in call.args[0]
+                for call in self.plugin.log.warning.call_args_list
+            ))
 
     def test_errforward_listb_without_end_artifact(self):
         self.plugin.sc.getPosts.return_value = [{
@@ -803,6 +879,11 @@ class TestErrForward(unittest.TestCase):
 
     def _sign_with_custom_fields(self, private_key, payload):
         message = dict(payload)
+        if message.get('typ') == 'Cmd' and (
+            'ttl' not in message or 'trace' not in message
+        ):
+            message['ttl'] = 3
+            message['trace'] = [message.get('sender', 'peer')]
         encoded = json.dumps(message, sort_keys=True).encode('utf-8')
         message['sig'] = base64.b64encode(private_key.sign(encoded)).decode('ascii')
         return json.dumps(message)

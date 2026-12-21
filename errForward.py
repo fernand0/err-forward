@@ -57,6 +57,7 @@ MAX_MESSAGE_LENGTH = 3800  # Slightly less than 4000 to allow for JSON overhead
 # Default replay-protection windows (seconds)
 DEFAULT_REPLAY_WINDOW_SEC = 300
 DEFAULT_REPLY_REPLAY_WINDOW_SEC = 3600
+DEFAULT_FORWARD_TTL = 3
 SECURITY_LEVELS = {'strict', 'enrollment', 'permissive'}
 BOT_ID_FILENAME = 'errforward_bot_id'
 
@@ -373,6 +374,10 @@ class ErrForward(BotPlugin):
         if isinstance(payload_dict, dict) and payload_dict.get('userHost'):
             payload_dict['userHost'] = self._normalize_user_host(payload_dict['userHost'])
         message = dict(payload_dict)
+        if message.get('typ') == 'Cmd' and (
+            'ttl' not in message or 'trace' not in message
+        ):
+            message['ttl'], message['trace'] = self._new_forward_route()
         message.update({
             "ver": 1,
             "ts": now_ts,
@@ -488,6 +493,57 @@ class ErrForward(BotPlugin):
             result = json.dumps(payload)
         return result
 
+    def _new_forward_route(self):
+        """Return routing metadata for a command originating at this bot."""
+        return DEFAULT_FORWARD_TTL, [self._get_bot_id()]
+
+    def _validate_forward_route(self, payload):
+        """Validate hop metadata and reject commands that have looped back."""
+        if not isinstance(payload, dict):
+            return False, 'invalid_routing_metadata'
+
+        ttl = payload.get('ttl')
+        trace = payload.get('trace')
+        if (
+            not isinstance(ttl, int)
+            or isinstance(ttl, bool)
+            or ttl <= 0
+            or not isinstance(trace, list)
+            or not trace
+            or any(not isinstance(bot_id, str) or not bot_id for bot_id in trace)
+            or len(set(trace)) != len(trace)
+        ):
+            return False, 'invalid_routing_metadata'
+
+        bot_id = self._get_bot_id()
+        # A command originated locally may be observed once by this bot's
+        # poller before it reaches its peer. Any longer route containing the
+        # local ID has already looped back.
+        if bot_id in trace and not (
+            payload.get('sender') == bot_id and trace == [bot_id]
+        ):
+            return False, 'forwarding_loop'
+        return True, None
+
+    def _forward_route(self, message=None):
+        """Return decremented routing metadata for a forwarded command."""
+        ttl = getattr(message, 'forward_ttl', None)
+        trace = getattr(message, 'forward_trace', None)
+        if ttl is None or trace is None:
+            ttl, trace = self._new_forward_route()
+            return ttl, trace
+        if (
+            not isinstance(ttl, int)
+            or isinstance(ttl, bool)
+            or ttl <= 1
+            or not isinstance(trace, list)
+        ):
+            return None
+
+        bot_id = self._get_bot_id()
+        if bot_id in trace:
+            return None
+        return ttl - 1, [*trace, bot_id]
 
     def _cleanup_own_startup_posts(self):
         """Delete previous startup (Msg) and KeyAnnounce posts from this bot."""
@@ -1113,6 +1169,15 @@ class ErrForward(BotPlugin):
                         cmd=new_cmd,
                         args=msg.get('args', ''),
                     )
+                    route = msg.get('route')
+                    if route is None:
+                        route = self._forward_route(original_mess)
+                    if route is None:
+                        self.log.warning(
+                            f"Skipping broadcast to bot {bot}: forwarding hop limit reached"
+                        )
+                        continue
+                    payload['ttl'], payload['trace'] = route
                     payload['reply_to'] = reply_to
                     payload['exec_as'] = 'guest'
                     payload['req_id'] = uuid.uuid4().hex
@@ -1200,6 +1265,8 @@ class ErrForward(BotPlugin):
                 )
                 new_msg = Message(frm=sender, body=body_text)
                 new_msg.reply_to = reply_to
+                new_msg.forward_ttl = msg_e.get('ttl')
+                new_msg.forward_trace = msg_e.get('trace')
                 process_filters = getattr(
                     self._bot,
                     '_process_command_filters',
@@ -1239,6 +1306,8 @@ class ErrForward(BotPlugin):
                     return None
 
                 new_msg = filtered_msg
+                new_msg.forward_ttl = msg_e.get('ttl')
+                new_msg.forward_trace = msg_e.get('trace')
                 effective_cmd = filtered_cmd
                 new_args = filtered_args if filtered_args is not None else ""
                 method = list_commands.get(effective_cmd)
@@ -1707,6 +1776,17 @@ class ErrForward(BotPlugin):
 
             # Determine message type and dispatch
             msg_type = msg_e.get('typ') or msg_e.get('type')
+            if msg_type == 'Cmd':
+                route_ok, route_reason = self._validate_forward_route(msg_e)
+                if not route_ok:
+                    self._log_security_event(
+                        'forwarding_rejected',
+                        reason=route_reason,
+                        sender=msg_e.get('sender'),
+                        command=msg_e.get('cmd'),
+                        post_id=msg.get(self.id_post) if isinstance(msg, dict) else None,
+                    )
+                    continue
             if msg_type in ('Cmd', 'Rep'):
                 replay_ok, replay_reason = self._check_replay(msg_e, msg_type)
                 if not replay_ok:
@@ -1779,12 +1859,16 @@ class ErrForward(BotPlugin):
                         getattr(mess, 'reply_to', None)
                         or getattr(mess, 'frm', '')
                     )
+                    route = self._forward_route(mess)
+                    if route is None:
+                        return "Forwarding hop limit reached; command was not forwarded."
                     payload = self._build_message(
                         frm=reply_to,
                         typ='Cmd',
                         cmd=cmd,
                         args=new_args,
                     )
+                    payload['ttl'], payload['trace'] = route
                     payload['reply_to'] = reply_to
                     payload['exec_as'] = 'guest'
                     payload['req_id'] = uuid.uuid4().hex
