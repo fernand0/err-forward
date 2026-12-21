@@ -591,10 +591,13 @@ class TestErrForward(unittest.TestCase):
     def test_manage_reply_sends_to_original_requester(self):
         sent_messages = []
         self.plugin.send = lambda to, text: sent_messages.append((to, text))
+        self.plugin._register_pending_request('req-legacy-test', '@requester:test.org')
 
         msg_e = {
             'typ': 'Rep',
             'cmd': 'status',
+            'req_id': 'req-legacy-test',
+            'sender': 'bot2',
             'userName': 'testuser',
             'userHost': 'testhost',
             'frm': '@requester:test.org',
@@ -613,12 +616,15 @@ class TestErrForward(unittest.TestCase):
     def test_manage_reply_preserves_newlines(self):
         sent_messages = []
         self.plugin.send = lambda to, text: sent_messages.append((to, text))
+        self.plugin._register_pending_request('req-newlines', '@requester:test.org')
 
         self.plugin.manageReply(
             'test-channel',
             {
                 'typ': 'Rep',
                 'cmd': 'status',
+                'req_id': 'req-newlines',
+                'sender': 'bot2',
                 'userName': 'testuser',
                 'userHost': 'testhost',
                 'frm': '@requester:test.org',
@@ -702,10 +708,11 @@ class TestErrForward(unittest.TestCase):
             for call in self.plugin.log.warning.call_args_list
         ))
 
-    def test_manage_reply_accepts_legacy_bot_id_target(self):
+    def test_manage_reply_rejects_legacy_bot_id_target(self):
         sent_messages = []
         self.plugin.send = lambda to, text: sent_messages.append((to, text))
         self.plugin.config['bot_id'] = 'legacy-bot'
+        self.plugin.log.warning = MagicMock()
 
         msg_e = {
             'typ': 'Rep',
@@ -718,10 +725,11 @@ class TestErrForward(unittest.TestCase):
 
         self.plugin.manageReply('test-channel', msg_e, {'ts': '9999.8888'})
 
-        self.assertEqual(len(sent_messages), 1)
-        dest, content = sent_messages[0]
-        self.assertEqual(str(dest), '@requester:test.org')
-        self.assertEqual(content, 'Legacy reply')
+        self.assertEqual(sent_messages, [])
+        self.assertTrue(any(
+            'missing_req_id' in call.args[0]
+            for call in self.plugin.log.warning.call_args_list
+        ))
 
     def test_forward_command_validation_and_feedback(self):
         msg = Message(frm=self.bot.build_identifier('@alice:test.org'))

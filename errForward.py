@@ -1483,58 +1483,16 @@ class ErrForward(BotPlugin):
                 self._record_answered_req_id(req_id)
                 return None
 
-            if msg_e.get('userHost'):
-                msg_e['userHost'] = self._normalize_user_host(msg_e['userHost'])
-
-            target_name = msg_e.get('userName')
-            target_host = msg_e.get('userHost')
-            legacy_bot_id = self._get_bot_id()
-            is_current_target = (
-                target_name == self.user_name and target_host == self.user_host
+            self._log_security_event(
+                'reply_rejected',
+                reason='missing_req_id',
+                post_id=msg.get(self.id_post) if isinstance(msg, dict) else None,
             )
-            is_legacy_target = (
-                target_name == legacy_bot_id and target_host == 'err-forward'
-            )
-            self.log.info(f"Username: {self.user_name} Userhost: {self.user_host}"
-                          f" Target: {target_name} Target host: {target_host}"
-                          f" Legacy: {legacy_bot_id}")
-
-            # Versions using bot_id addressed replies as <bot_id>@err-forward.
-            if is_current_target or is_legacy_target:
-                self.log.info(f"It's for me ({self.user_name}@{self.user_host})")
-                raw_args = msg_e.get('args', '')
-                replies = urllib.parse.unquote(raw_args) if raw_args else ""
-
-                frm = msg_e.get('reply_to') or msg_e.get('frm')
-                # Determine the requested recipient without administrator fallback.
-                msg_to = None
-                if frm and frm != '-':
-                    try:
-                        msg_to = self._bot.build_identifier(frm)
-                    except Exception:
-                        msg_to = None
-
-                if not msg_to:
-                    self._log_security_event(
-                        'reply_rejected',
-                        reason='missing_or_invalid_recipient',
-                        post_id=msg.get(self.id_post) if isinstance(msg, dict) else None,
-                        target=target_name,
-                    )
-
-                try:
-                    if isinstance(msg, dict) and self.id_post in msg:
-                        self.sc.deletePostId(msg[self.id_post])
-                except Exception as e:
-                    self.log.error(f"Failed to delete reply post: {e}")
-
-                # Safe markdown escaping without Python 3.12 syntax warning
-                replies = replies.replace('_', r'\_')
-
-                if msg_to and replies:
-                    self.send(msg_to, replies)
-                else:
-                    self.log.warning(f"No recipient found for reply: {replies}")
+            try:
+                if isinstance(msg, dict) and self.id_post in msg:
+                    self.sc.deletePostId(msg[self.id_post])
+            except Exception as e:
+                self.log.error(f"Failed to delete rejected reply post: {e}")
 
         return None
 
