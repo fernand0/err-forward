@@ -83,17 +83,6 @@ class ErrForward(BotPlugin):
     An Err plugin for forwarding instructions
     """
 
-    channel = None
-    sc = None
-    id_post = 'ts'
-    idPost = 'ts'
-    user_name = None
-    user_host = None
-
-    def __init__(self, bot):
-        super().__init__(bot)
-        self._sc_lock = threading.RLock()
-
     def _sc_call(self, method_name, *args):
         """Call a social client method while holding the shared-client lock."""
         with self._sc_lock:
@@ -653,6 +642,16 @@ class ErrForward(BotPlugin):
         """
         self.log.info("Super activation")
         super().activate()
+
+        channel = None
+        sc = None
+        id_post = 'ts'
+        idPost = 'ts'
+        user_name = None
+        user_host = None
+
+        self._sc_lock = threading.RLock()
+
 
         if not self.config:
             self.log.info("ErrForward is not configured. Forbid activation")
