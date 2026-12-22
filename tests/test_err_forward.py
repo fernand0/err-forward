@@ -359,6 +359,42 @@ class TestErrForward(unittest.TestCase):
             unquoted_reply,
         )
 
+    def test_manage_command_publishes_signed_generic_error_reply(self):
+        def failing_command(mess, args):
+            raise RuntimeError('secret internal details')
+
+        self.bot.all_commands['failing'] = failing_command
+        self.plugin.config['forward_permissions'] = {'bot1': ['failing']}
+
+        self.plugin.manageCommand(
+            'test-channel',
+            {
+                'typ': 'Cmd',
+                'cmd': '!failing',
+                'args': '',
+                'frm': '@requester:test.org',
+                'reply_to': '@requester:test.org',
+                'req_id': 'req-failing',
+                'sender': 'bot1',
+                'userName': 'requester',
+                'userHost': 'test.org',
+            },
+            {'ts': 'failing-command'},
+        )
+
+        reply_post = self.plugin.sc.publishPost.call_args.args[0]
+        reply_payload, verified, is_signed = self.plugin._try_verify_envelope(
+            reply_post
+        )
+        self.assertTrue(is_signed)
+        self.assertTrue(verified)
+        self.assertEqual(reply_payload['typ'], 'Rep')
+        self.assertEqual(reply_payload['req_id'], 'req-failing')
+        self.assertEqual(reply_payload['reply_to'], '@requester:test.org')
+        error_text = urllib.parse.unquote(reply_payload['args'])
+        self.assertIn("Remote command 'failing' failed unexpectedly.", error_text)
+        self.assertNotIn('secret internal details', error_text)
+
     def test_forward_execute_and_receive_signed_reply_with_encoded_args(self):
         with tempfile.TemporaryDirectory() as directory:
             key_path = os.path.join(directory, 'bot1_key.pem')

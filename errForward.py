@@ -1387,8 +1387,20 @@ class ErrForward(BotPlugin):
                                     f"{template}.md"
                                 ).render(reply)
 
-                    # Split long replies into chunks
                     txt_chunks = self._split_message(txt_r)
+                except Exception as e:
+                    self.log.exception(
+                        f"Error executing forwarded command '{effective_cmd}'"
+                    )
+                    self._publish_command_error(
+                        chan,
+                        msg_e,
+                        reply_to,
+                        effective_cmd,
+                    )
+                    return None
+
+                try:
                     publish_chan = chan or self._sc_call('getChannel')
                     for chunk in txt_chunks:
                         reply_payload = self._build_message(
@@ -1405,7 +1417,7 @@ class ErrForward(BotPlugin):
                         reply_msg = self._sign_envelope(reply_payload)
                         self._sc_call('publishPost', reply_msg, '', publish_chan)
                 except Exception as e:
-                    self.log.error(f"Error executing or replying to command {cmd_name}: {e}")
+                    self.log.error(f"Error replying to command {cmd_name}: {e}")
             else:
                 self.log.info(f"Command not available: {effective_cmd}")
         self.log.info("End manage command")
@@ -1433,6 +1445,29 @@ class ErrForward(BotPlugin):
             )
         except Exception as e:
             self.log.error(f"Failed to publish command denial: {e}")
+
+    def _publish_command_error(self, chan, msg_e, reply_to, command):
+        """Return a generic signed failure for an unexpected command error."""
+        reply_payload = self._build_message(
+            typ='Rep',
+            usr=msg_e.get('userName', ''),
+            host=msg_e.get('userHost', ''),
+            frm=reply_to,
+            cmd=command,
+            args=f"Remote command '{command}' failed unexpectedly.",
+        )
+        reply_payload['reply_to'] = reply_to
+        if msg_e.get('req_id'):
+            reply_payload['req_id'] = msg_e['req_id']
+        try:
+            self._sc_call(
+                'publishPost',
+                self._sign_envelope(reply_payload),
+                '',
+                chan or self._sc_call('getChannel'),
+            )
+        except Exception as e:
+            self.log.error(f"Failed to publish command error: {e}")
 
     def manage_reply(self, *args):
         if len(args) == 3:
