@@ -85,7 +85,11 @@ class ErrForward(BotPlugin):
 
     def _sc_call(self, method_name, *args):
         """Call a social client method while holding the shared-client lock."""
-        with self._sc_lock:
+        lock = getattr(self, '_sc_lock', None)
+        if lock is None:
+            lock = threading.RLock()
+            self._sc_lock = lock
+        with lock:
             return getattr(self.sc, method_name)(*args)
 
     def _get_bot_id_path(self):
@@ -550,7 +554,11 @@ class ErrForward(BotPlugin):
         if hasattr(self, 'sc') and self.sc:
             posts = []
             try:
-                with self._sc_lock:
+                lock = getattr(self, '_sc_lock', None)
+                if lock is None:
+                    lock = threading.RLock()
+                    self._sc_lock = lock
+                with lock:
                     self.sc.setPosts()
                     posts = self.sc.getPosts() or []
             except Exception as e:
@@ -651,6 +659,12 @@ class ErrForward(BotPlugin):
         user_host = None
 
         self._sc_lock = threading.RLock()
+        self.channel = channel
+        self.sc = sc
+        self.id_post = id_post
+        self.idPost = idPost
+        self.user_name = user_name
+        self.user_host = user_host
 
 
         if not self.config:
@@ -1218,6 +1232,7 @@ class ErrForward(BotPlugin):
         else:
             return None
 
+        post_id_key = getattr(self, 'id_post', 'ts')
         cmd = msg_e.get('cmd', '') if isinstance(msg_e, dict) else ''
         self.log.info(f"Start manage command ({cmd})")
         bot_prefix = getattr(self._bot.bot_config, 'BOT_PREFIX', '!')
@@ -1236,13 +1251,20 @@ class ErrForward(BotPlugin):
                     'command_sender_substituted',
                     reason='missing_or_untrusted_sender',
                     command=cmd_name,
-                    post_id=msg.get(self.id_post) if isinstance(msg, dict) else None,
+                    post_id=msg.get(post_id_key) if isinstance(msg, dict) else None,
                     execution_identity=str(sender),
                 )
 
+            self._log_audit_event(
+                'Cmd',
+                msg_e,
+                command=cmd_name,
+                outcome='accepted',
+                post_id=msg.get(post_id_key) if isinstance(msg, dict) else None,
+            )
             try:
-                if isinstance(msg, dict) and self.id_post in msg:
-                    self._sc_call('deletePostId', msg[self.id_post])
+                if isinstance(msg, dict) and post_id_key in msg:
+                    self._sc_call('deletePostId', msg[post_id_key])
             except Exception as e:
                 self.log.error(f"Failed to delete command post: {e}")
 
@@ -1478,6 +1500,7 @@ class ErrForward(BotPlugin):
         else:
             return None
 
+        post_id_key = getattr(self, 'id_post', 'ts')
         self.log.info(f"Start manage reply ({msg})")
         if isinstance(msg_e, dict):
             req_id = msg_e.get('req_id')
@@ -1494,11 +1517,11 @@ class ErrForward(BotPlugin):
                         reason='unknown_or_unexpected_req_id',
                         req_id=req_id,
                         sender=actual_peer,
-                        post_id=msg.get(self.id_post) if isinstance(msg, dict) else None,
+                        post_id=msg.get(post_id_key) if isinstance(msg, dict) else None,
                     )
                     try:
-                        if isinstance(msg, dict) and self.id_post in msg:
-                            self._sc_call('deletePostId', msg[self.id_post])
+                        if isinstance(msg, dict) and post_id_key in msg:
+                            self._sc_call('deletePostId', msg[post_id_key])
                     except Exception as e:
                         self.log.error(f"Failed to delete rejected reply post: {e}")
                     return None
@@ -1511,9 +1534,17 @@ class ErrForward(BotPlugin):
                 except Exception:
                     pass
 
+                self._log_audit_event(
+                    'Rep',
+                    msg_e,
+                    command=msg_e.get('cmd'),
+                    outcome='accepted',
+                    recipient=pending.get('recipient'),
+                    post_id=msg.get(post_id_key) if isinstance(msg, dict) else None,
+                )
                 try:
-                    if isinstance(msg, dict) and self.id_post in msg:
-                        self._sc_call('deletePostId', msg[self.id_post])
+                    if isinstance(msg, dict) and post_id_key in msg:
+                        self._sc_call('deletePostId', msg[post_id_key])
                 except Exception as e:
                     self.log.error(f"Failed to delete reply post: {e}")
 
@@ -1532,11 +1563,11 @@ class ErrForward(BotPlugin):
             self._log_security_event(
                 'reply_rejected',
                 reason='missing_req_id',
-                post_id=msg.get(self.id_post) if isinstance(msg, dict) else None,
+                post_id=msg.get(post_id_key) if isinstance(msg, dict) else None,
             )
             try:
-                if isinstance(msg, dict) and self.id_post in msg:
-                    self._sc_call('deletePostId', msg[self.id_post])
+                if isinstance(msg, dict) and post_id_key in msg:
+                    self._sc_call('deletePostId', msg[post_id_key])
             except Exception as e:
                 self.log.error(f"Failed to delete rejected reply post: {e}")
 
@@ -1583,6 +1614,15 @@ class ErrForward(BotPlugin):
     def _log_security_event(self, event, **fields):
         record = {'event': event, **fields}
         self.log.warning(f"security_event={json.dumps(record, sort_keys=True)}")
+
+    def _log_audit_event(self, msg_type, msg_e, **fields):
+        record = {
+            'typ': msg_type,
+            'sender': msg_e.get('sender'),
+            'req_id': msg_e.get('req_id'),
+            **fields,
+        }
+        self.log.info(f"AUDIT: {json.dumps(record, sort_keys=True)}")
 
     def _get_replay_window(self, msg_type):
         """Return the freshness window in seconds for the given message type."""
@@ -1745,9 +1785,10 @@ class ErrForward(BotPlugin):
 
     def _handle_expired_own_command(self, msg_e, msg):
         """Delete an expired command sent by this bot and notify the requester once."""
-        if isinstance(msg, dict) and self.id_post in msg:
+        post_id_key = getattr(self, 'id_post', 'ts')
+        if isinstance(msg, dict) and post_id_key in msg:
             try:
-                self._sc_call('deletePostId', msg[self.id_post])
+                self._sc_call('deletePostId', msg[post_id_key])
             except Exception as e:
                 self.log.error(f"Failed to delete expired command post: {e}")
 
@@ -1793,11 +1834,12 @@ class ErrForward(BotPlugin):
             'expired_command_cleaned',
             command=msg_e.get('cmd'),
             sender=sender,
-            post_id=msg.get(self.id_post) if isinstance(msg, dict) else None,
+            post_id=msg.get(post_id_key) if isinstance(msg, dict) else None,
         )
 
     def manage_posts(self):
         self.log.info("Start manage posts")
+        post_id_key = getattr(self, 'id_post', 'ts')
 
         # Skip processing if plugin is not fully configured
         if not hasattr(self, 'sc') or not self.sc:
@@ -1807,7 +1849,11 @@ class ErrForward(BotPlugin):
 
         posts = []
         try:
-            with self._sc_lock:
+            lock = getattr(self, '_sc_lock', None)
+            if lock is None:
+                lock = threading.RLock()
+                self._sc_lock = lock
+            with lock:
                 self.sc.setPosts()
                 posts = self.sc.getPosts() or []
         except Exception as e:
@@ -1837,7 +1883,7 @@ class ErrForward(BotPlugin):
                         keys = self._load_peer_keys()
                         existing_key = keys.get(sender)
                         security_level = self._get_security_level()
-                        post_id = msg.get(self.id_post) if isinstance(msg, dict) else None
+                        post_id = msg.get(post_id_key) if isinstance(msg, dict) else None
                         if existing_key == pubkey:
                             self.log.debug(
                                 f"Ignoring duplicate key announcement for {sender}"
@@ -1916,7 +1962,7 @@ class ErrForward(BotPlugin):
                         reason=route_reason,
                         sender=msg_e.get('sender'),
                         command=msg_e.get('cmd'),
-                        post_id=msg.get(self.id_post) if isinstance(msg, dict) else None,
+                        post_id=msg.get(post_id_key) if isinstance(msg, dict) else None,
                     )
                     continue
             if msg_type in ('Cmd', 'Rep'):
@@ -1940,7 +1986,7 @@ class ErrForward(BotPlugin):
                             typ=msg_type,
                             sender=msg_e.get('sender'),
                             command=msg_e.get('cmd'),
-                            post_id=msg.get(self.id_post) if isinstance(msg, dict) else None,
+                            post_id=msg.get(post_id_key) if isinstance(msg, dict) else None,
                         )
                     continue
 
@@ -2039,7 +2085,11 @@ class ErrForward(BotPlugin):
         if not getattr(self, 'sc', None):
             return []
 
-        with self._sc_lock:
+        lock = getattr(self, '_sc_lock', None)
+        if lock is None:
+            lock = threading.RLock()
+            self._sc_lock = lock
+        with lock:
             if not getattr(self.sc, 'posts', None):
                 self.sc.setPosts()
             posts = self.sc.getPosts() or []

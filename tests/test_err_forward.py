@@ -318,6 +318,14 @@ class TestErrForward(unittest.TestCase):
 
         self.bot.all_commands['testcmd'] = dummy_cmd
         self.plugin.config['forward_permissions'] = {'bot1': ['testcmd']}
+        self.plugin.log.info = MagicMock()
+        audit_order = []
+        self.plugin.log.info.side_effect = lambda text: audit_order.append(
+            'audit' if text.startswith('AUDIT:') else 'other'
+        )
+        self.plugin.sc.deletePostId.side_effect = lambda post_id: audit_order.append(
+            'delete'
+        )
 
         msg_e = {
             'typ': 'Cmd',
@@ -344,6 +352,13 @@ class TestErrForward(unittest.TestCase):
         )
         self.assertEqual(received_msg[0].body, '!testcmd hello world')
         self.assertEqual(received_args[0], 'hello world')
+        self.assertTrue(any(
+            'AUDIT:' in call.args[0]
+            and '"typ": "Cmd"' in call.args[0]
+            and '"outcome": "accepted"' in call.args[0]
+            for call in self.plugin.log.info.call_args_list
+        ))
+        self.assertLess(audit_order.index('audit'), audit_order.index('delete'))
 
         # Ensure a reply post was published preserving reply_to routing
         self.plugin.sc.publishPost.assert_called()
@@ -730,6 +745,7 @@ class TestErrForward(unittest.TestCase):
     def test_manage_reply_routes_req_id_using_stored_recipient(self):
         sent_messages = []
         self.plugin.send = lambda to, text: sent_messages.append((str(to), text))
+        self.plugin.log.info = MagicMock()
         self.plugin._register_pending_request('req-1', '@original:test.org')
 
         self.plugin.manageReply(
@@ -748,6 +764,12 @@ class TestErrForward(unittest.TestCase):
         )
 
         self.assertEqual(sent_messages, [('@original:test.org', 'Reply')])
+        self.assertTrue(any(
+            'AUDIT:' in call.args[0]
+            and '"typ": "Rep"' in call.args[0]
+            and '"req_id": "req-1"' in call.args[0]
+            for call in self.plugin.log.info.call_args_list
+        ))
 
     def test_manage_reply_rejects_unknown_req_id(self):
         sent_messages = []
