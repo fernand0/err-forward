@@ -26,13 +26,6 @@ except ImportError:
     tenv = None
 
 
-# Path to store peer public keys
-PEER_KEYS_FILE = os.path.join(os.path.dirname(__file__), 'peer_keys.json')
-PEER_KEY_CANDIDATES_FILE = os.path.join(
-    os.path.dirname(__file__),
-    'peer_key_candidates.json',
-)
-
 # Mapping of social modules to their respective message ID fields
 MODULE_ID_MAP = {
     'moduleSlack': 'ts',
@@ -60,7 +53,6 @@ DEFAULT_REPLAY_WINDOW_SEC = 300
 DEFAULT_REPLY_REPLAY_WINDOW_SEC = 3600
 DEFAULT_FORWARD_TTL = 3
 SECURITY_LEVELS = {'strict', 'enrollment', 'permissive'}
-BOT_ID_FILENAME = 'errforward_bot_id'
 
 
 class _ForwardProxyIdentity:
@@ -92,45 +84,60 @@ class ErrForward(BotPlugin):
         with lock:
             return getattr(self.sc, method_name)(*args)
 
-    def _get_data_dir(self):
-        """Return Errbot's configured BOT_DATA_DIR."""
-        bot_config = getattr(getattr(self, '_bot', None), 'bot_config', None)
-        data_dir = getattr(bot_config, 'BOT_DATA_DIR', None)
-        if not data_dir or not os.path.isdir(data_dir):
-            raise RuntimeError(f"Bot data directory does not exist: {data_dir}")
-        return data_dir
+    def _get_forward_id_path(self):
+        """Return the path used to persist ErrForward's forward identity."""
+        forward_id_filename = 'errforward_bot_id'
+        bot_data_dir = self.bot_config.BOT_DATA_DIR
+        return os.path.join(bot_data_dir, forward_id_filename)
 
-    def _get_bot_id(self):
-        """Return the configured or persistently generated protocol identity."""
+    def _get_forward_id(self):
+        """Return the configured or persistently generated forward identity."""
         configured = (self.config or {}).get('bot_id')
         if configured and str(configured).strip():
             return str(configured).strip()
 
-        bot_id_path = os.path.join(self._get_data_dir(), BOT_ID_FILENAME)
+        forward_id_path = self._get_forward_id_path()
         try:
-            with open(bot_id_path, 'r', encoding='ascii') as f:
-                bot_id = f.read().strip()
+            with open(forward_id_path, 'r', encoding='ascii') as f:
+                forward_id = f.read().strip()
         except FileNotFoundError:
-            bot_id = f"ef-{uuid.uuid4().hex}"
+            forward_id = f"ef-{uuid.uuid4().hex}"
             try:
-                with open(bot_id_path, 'x', encoding='ascii') as f:
-                    f.write(bot_id + '\n')
-                os.chmod(bot_id_path, 0o600)
+                with open(forward_id_path, 'x', encoding='ascii') as f:
+                    f.write(forward_id + '\n')
+                os.chmod(forward_id_path, 0o600)
             except FileExistsError:
-                with open(bot_id_path, 'r', encoding='ascii') as f:
-                    bot_id = f.read().strip()
+                with open(forward_id_path, 'r', encoding='ascii') as f:
+                    forward_id = f.read().strip()
             except OSError as e:
                 raise RuntimeError(
-                    f"Failed to persist generated bot_id to {bot_id_path}: {e}"
+                    f"Failed to persist generated forward_id to {forward_id_path}: {e}"
                 ) from e
 
-        if not bot_id:
-            raise RuntimeError(f"Persisted bot_id is empty: {bot_id_path}")
-        return bot_id
+        if not forward_id:
+            raise RuntimeError(f"Persisted forward_id is empty: {forward_id_path}")
+        return forward_id
 
     def _get_default_key_path(self):
-        """Return the default path for the bot's private key in BOT_DATA_DIR."""
-        return os.path.join(self._get_data_dir(), f"{self._get_bot_id()}_key.pem")
+        """Return this ErrForward instance's default private-key path."""
+        return os.path.join(
+            self.bot_config.BOT_DATA_DIR, f"{self._get_forward_id()}_key.pem"
+        )
+
+    def _get_peer_keys_path(self):
+        """Return the path for persisted trusted peer keys."""
+        return os.path.join(self.bot_config.BOT_DATA_DIR, 'peer_keys.json')
+
+    def _get_peer_key_candidates_path(self):
+        """Return the path for persisted untrusted peer-key candidates."""
+        return os.path.join(
+            self.bot_config.BOT_DATA_DIR, 'peer_key_candidates.json'
+        )
+
+    @staticmethod
+    def _get_legacy_peer_state_path(filename):
+        """Return the former plugin-directory path for a peer-state file."""
+        return os.path.join(os.path.dirname(__file__), filename)
 
     def _load_private_key(self):
         """Load or generate an Ed25519 private key for this bot.
@@ -163,12 +170,15 @@ class ErrForward(BotPlugin):
 
     def _load_peer_keys(self):
         """Load known peer public keys from JSON file.
-        Returns a dict mapping bot_id to base64-encoded public key.
+        Returns a dict mapping forward_id to base64-encoded public key.
         """
         peer_keys = {}
-        if os.path.exists(PEER_KEYS_FILE):
+        peer_keys_path = self._get_peer_keys_path()
+        if not os.path.exists(peer_keys_path):
+            peer_keys_path = self._get_legacy_peer_state_path('peer_keys.json')
+        if os.path.exists(peer_keys_path):
             try:
-                with open(PEER_KEYS_FILE, 'r') as f:
+                with open(peer_keys_path, 'r') as f:
                     peer_keys = json.load(f)
             except Exception:
                 self.log.warning("Failed to load peer_keys.json, starting fresh.")
@@ -177,7 +187,7 @@ class ErrForward(BotPlugin):
     def _save_peer_keys(self, keys_dict):
         """Persist peer public keys dict to JSON file."""
         try:
-            with open(PEER_KEYS_FILE, 'w') as f:
+            with open(self._get_peer_keys_path(), 'w') as f:
                 json.dump(keys_dict, f, indent=2)
         except Exception as e:
             self.log.error(f"Failed to save peer keys: {e}")
@@ -185,9 +195,14 @@ class ErrForward(BotPlugin):
 
     def _load_peer_key_candidates(self):
         candidates = {}
-        if os.path.exists(PEER_KEY_CANDIDATES_FILE):
+        candidates_path = self._get_peer_key_candidates_path()
+        if not os.path.exists(candidates_path):
+            candidates_path = self._get_legacy_peer_state_path(
+                'peer_key_candidates.json'
+            )
+        if os.path.exists(candidates_path):
             try:
-                with open(PEER_KEY_CANDIDATES_FILE, 'r') as f:
+                with open(candidates_path, 'r') as f:
                     candidates = json.load(f)
             except Exception:
                 self.log.warning(
@@ -197,7 +212,7 @@ class ErrForward(BotPlugin):
 
     def _save_peer_key_candidates(self, candidates):
         try:
-            with open(PEER_KEY_CANDIDATES_FILE, 'w') as f:
+            with open(self._get_peer_key_candidates_path(), 'w') as f:
                 json.dump(candidates, f, indent=2)
         except Exception as e:
             self.log.error(f"Failed to save peer key candidates: {e}")
@@ -265,7 +280,7 @@ class ErrForward(BotPlugin):
             ):
                 return False
             signed_message, sender = self._normalize_signed_payload(envelope)
-            if sender == self._get_bot_id():
+            if sender == self._get_forward_id():
                 return False
             pubkey = envelope['pubkey']
             candidates = self._load_peer_key_candidates()
@@ -348,7 +363,7 @@ class ErrForward(BotPlugin):
         )).decode('ascii')
         self.log.debug(f"Sender active public key: {sender_pub}")  # <--- ADD THIS
 
-        bot_id = self._get_bot_id()
+        forward_id = self._get_forward_id()
         now_ts = int(time.time())
         # Ensure payload dict is normalized (userHost) before signing
         if isinstance(payload_dict, dict) and payload_dict.get('userHost'):
@@ -362,7 +377,7 @@ class ErrForward(BotPlugin):
             "ver": 1,
             "ts": now_ts,
             "nonce": uuid.uuid4().hex,
-            "sender": bot_id,
+            "sender": forward_id,
         })
         payload_json = json.dumps(message, sort_keys=True).encode('utf-8')
         self.log.debug(f"Payload signed: {payload_json}")
@@ -426,9 +441,9 @@ class ErrForward(BotPlugin):
                 signed_message = payload
                 if payload and sig_b64 and sender:
                     peer_keys = self._load_peer_keys()
-                    own_bot_id = self._normalize_sender(self._get_bot_id() or '')
+                    own_forward_id = self._normalize_sender(self._get_forward_id() or '')
                     security_level = self._get_security_level()
-                    if sender == own_bot_id:
+                    if sender == own_forward_id:
                         pub_b64 = self._get_own_public_key_b64() or peer_keys.get(sender)
                     elif (
                         payload.get('typ') == 'KeyAnnounce'
@@ -475,7 +490,7 @@ class ErrForward(BotPlugin):
 
     def _new_forward_route(self):
         """Return routing metadata for a command originating at this bot."""
-        return DEFAULT_FORWARD_TTL, [self._get_bot_id()]
+        return DEFAULT_FORWARD_TTL, [self._get_forward_id()]
 
     def _validate_forward_route(self, payload):
         """Validate hop metadata and reject commands that have looped back."""
@@ -495,12 +510,12 @@ class ErrForward(BotPlugin):
         ):
             return False, 'invalid_routing_metadata'
 
-        bot_id = self._get_bot_id()
+        forward_id = self._get_forward_id()
         # A command originated locally may be observed once by this bot's
         # poller before it reaches its peer. Any longer route containing the
         # local ID has already looped back.
-        if bot_id in trace and not (
-            payload.get('sender') == bot_id and trace == [bot_id]
+        if forward_id in trace and not (
+            payload.get('sender') == forward_id and trace == [forward_id]
         ):
             return False, 'forwarding_loop'
         return True, None
@@ -520,10 +535,10 @@ class ErrForward(BotPlugin):
         ):
             return None
 
-        bot_id = self._get_bot_id()
-        if bot_id in trace:
+        forward_id = self._get_forward_id()
+        if forward_id in trace:
             return None
-        return ttl - 1, [*trace, bot_id]
+        return ttl - 1, [*trace, forward_id]
 
     def _cleanup_own_startup_posts(self):
         """Delete previous startup (Msg) and KeyAnnounce posts from this bot."""
@@ -542,7 +557,7 @@ class ErrForward(BotPlugin):
                 self.log.error(f"Failed to fetch posts for startup cleanup: {e}")
                 posts = []
 
-            bot_id = self._get_bot_id()
+            forward_id = self._get_forward_id()
             for msg in posts:
                 if not isinstance(msg, dict) or self.id_post not in msg:
                     continue
@@ -560,7 +575,7 @@ class ErrForward(BotPlugin):
                     continue
 
                 sender = self._normalize_sender(msg_e.get('sender') or '')
-                if bot_id and sender == bot_id:
+                if forward_id and sender == forward_id:
                     try:
                         self._call_social_method('deletePostId', msg[self.id_post])
                         deleted += 1
@@ -573,8 +588,8 @@ class ErrForward(BotPlugin):
 
     def _publish_startup_posts(self, chan):
         """Publish signed activation (Hello!) and KeyAnnounce posts to the channel."""
-        bot_prefix = getattr(self._bot.bot_config, 'BOT_PREFIX', '!')
-        bot_identifier = self._get_bot_id()
+        bot_prefix = getattr(self.bot_config, 'BOT_PREFIX', '!')
+        forward_id = self._get_forward_id()
         ip_info = (
             f" IP: {self.get_my_ip()}."
             if self.config.get('announce_ip', False)
@@ -584,7 +599,7 @@ class ErrForward(BotPlugin):
 
         hello_payload = self._build_message(
             typ='Msg',
-            args=f"Bot '{bot_identifier}' online.{ip_info} Commands [{bot_prefix}].",
+            args=f"Bot '{forward_id}' online.{ip_info} Commands [{bot_prefix}].",
         )
 
         pub_bytes = private_key.public_key().public_bytes(
@@ -659,7 +674,7 @@ class ErrForward(BotPlugin):
             self['userName'] = self.user_name
             self.user_host = self.config.get('user_host') or os.uname()[1]
             self['userHost'] = self.user_host
-            self.log.info(f"ErrForward bot_id: {self._get_bot_id()}")
+            self.log.info(f"ErrForward forward_id: {self._get_forward_id()}")
 
             loaded = False
             try:
@@ -834,7 +849,7 @@ class ErrForward(BotPlugin):
             return False
 
         command_names = {command}
-        bot_prefix = getattr(self._bot.bot_config, 'BOT_PREFIX', '!')
+        bot_prefix = getattr(self.bot_config, 'BOT_PREFIX', '!')
         if bot_prefix:
             command_names.add(f"{bot_prefix}{command}")
         allowed_names = {str(item) for item in allowed}
@@ -1212,7 +1227,7 @@ class ErrForward(BotPlugin):
         post_id_key = getattr(self, 'id_post', 'ts')
         cmd = msg_e.get('cmd', '') if isinstance(msg_e, dict) else ''
         self.log.info(f"Start manage command ({cmd})")
-        bot_prefix = getattr(self._bot.bot_config, 'BOT_PREFIX', '!')
+        bot_prefix = getattr(self.bot_config, 'BOT_PREFIX', '!')
         self.log.info(f"Bot prefix: {bot_prefix}")
         len_prefix = len(bot_prefix)
         prefix = cmd[:len_prefix]
@@ -1842,7 +1857,7 @@ class ErrForward(BotPlugin):
                 if payload.get('typ') == 'KeyAnnounce':
                     sender = payload.get('sender')
                     pubkey = payload.get('pubkey')
-                    if sender == self._get_bot_id():
+                    if sender == self._get_forward_id():
                         self.log.debug("Skipping our own key announcement")
                         continue
                     self.log.debug(f"Sender: {sender} PubKey: {pubkey}")
@@ -1939,7 +1954,7 @@ class ErrForward(BotPlugin):
                     is_own_expired_cmd = (
                         msg_type == 'Cmd'
                         and replay_reason == 'stale_timestamp'
-                        and msg_e.get('sender') == self._get_bot_id()
+                        and msg_e.get('sender') == self._get_forward_id()
                         and isinstance(ts, (int, float))
                         and not isinstance(ts, bool)
                         and (time.time() - ts) > self._get_replay_window('Cmd')

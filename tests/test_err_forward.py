@@ -1227,7 +1227,7 @@ class TestErrForward(unittest.TestCase):
     def test_manage_posts_cleans_up_expired_own_command_without_own_key_in_peer_keys(self):
         with tempfile.TemporaryDirectory() as directory:
             key_path = os.path.join(directory, 'bot1_key.pem')
-            peer_keys_path = os.path.join(directory, 'peer_keys.json')
+            peer_keys_path = os.path.join(self.data_dir.name, 'peer_keys.json')
             with open(peer_keys_path, 'w') as f:
                 json.dump({}, f)
 
@@ -1256,8 +1256,7 @@ class TestErrForward(unittest.TestCase):
             })
             self.plugin.sc.getPosts.return_value = [{'ts': '600.1', 'text': expired_own_cmd}]
 
-            with patch('errForward.PEER_KEYS_FILE', peer_keys_path), \
-                 patch('errForward.time.time', return_value=1400):
+            with patch('errForward.time.time', return_value=1400):
                 self.plugin.managePosts()
 
             self.plugin.manage_command.assert_not_called()
@@ -1835,15 +1834,6 @@ class TestErrForward(unittest.TestCase):
         key = self.plugin._load_private_key()
         self.assertIsNotNone(key)
 
-    def test_get_data_dir_requires_existing_bot_data_dir(self):
-        delattr(self.bot.bot_config, 'BOT_DATA_DIR')
-        with self.assertRaises(RuntimeError):
-            self.plugin._get_data_dir()
-
-        self.bot.bot_config.BOT_DATA_DIR = os.path.join(self.data_dir.name, 'missing')
-        with self.assertRaises(RuntimeError):
-            self.plugin._get_data_dir()
-
 
 
     def test_manage_command_split_args_with_space(self):
@@ -1945,27 +1935,27 @@ class TestErrForward(unittest.TestCase):
         self.assertIsInstance(received_args[0], str)
         self.assertEqual(received_args[0], 'hello world')
 
-    def test_get_bot_id(self):
+    def test_get_forward_id(self):
         # 1. Config override
         self.plugin.config = {'bot_id': 'custom_bot'}
-        self.assertEqual(self.plugin._get_bot_id(), 'custom_bot')
+        self.assertEqual(self.plugin._get_forward_id(), 'custom_bot')
 
         # 2. Generate and persist an opaque ID when no override is configured
         self.plugin.config = {}
         self.plugin.user_name = 'alice'
         self.plugin.user_host = 'example.org'
-        bot_id = self.plugin._get_bot_id()
-        self.assertRegex(bot_id, r'^ef-[0-9a-f]{32}$')
+        forward_id = self.plugin._get_forward_id()
+        self.assertRegex(forward_id, r'^ef-[0-9a-f]{32}$')
         with open(
             os.path.join(self.data_dir.name, 'errforward_bot_id'),
             encoding='ascii',
         ) as f:
-            self.assertEqual(bot_id, f.read().strip())
+            self.assertEqual(forward_id, f.read().strip())
 
         # 3. A new plugin instance reuses the persisted ID
         restarted = ErrForward(self.bot)
         restarted.config = {}
-        self.assertEqual(restarted._get_bot_id(), bot_id)
+        self.assertEqual(restarted._get_forward_id(), forward_id)
 
     def test_normalize_sender(self):
         normalize = self.plugin._normalize_sender
