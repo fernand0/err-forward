@@ -83,31 +83,22 @@ class ErrForward(BotPlugin):
     An Err plugin for forwarding instructions
     """
 
-    def _sc_call(self, method_name, *args):
+    def _call_social_method(self, method_name, *args):
         """Call a social client method while holding the shared-client lock."""
-        lock = getattr(self, '_sc_lock', None)
+        lock = getattr(self, '_social_client_lock', None)
         if lock is None:
             lock = threading.RLock()
-            self._sc_lock = lock
+            self._social_client_lock = lock
         with lock:
             return getattr(self.sc, method_name)(*args)
 
-    def _get_bot_id_path(self):
-        """Return the persistent path used for an automatically generated ID."""
-        bot_config = getattr(self._bot, 'bot_config', None)
-        bot_data_dir = getattr(bot_config, 'BOT_DATA_DIR', None)
-        user_errbot = os.path.expanduser('~/.errbot')
-
-        if bot_data_dir:
-            data_dir = bot_data_dir
-        elif os.path.isdir(user_errbot):
-            data_dir = user_errbot
-        else:
-            data_dir = os.path.dirname(__file__)
-
-        if not os.path.isdir(data_dir):
+    def _get_data_dir(self):
+        """Return Errbot's configured BOT_DATA_DIR."""
+        bot_config = getattr(getattr(self, '_bot', None), 'bot_config', None)
+        data_dir = getattr(bot_config, 'BOT_DATA_DIR', None)
+        if not data_dir or not os.path.isdir(data_dir):
             raise RuntimeError(f"Bot data directory does not exist: {data_dir}")
-        return os.path.join(data_dir, BOT_ID_FILENAME)
+        return data_dir
 
     def _get_bot_id(self):
         """Return the configured or persistently generated protocol identity."""
@@ -115,7 +106,7 @@ class ErrForward(BotPlugin):
         if configured and str(configured).strip():
             return str(configured).strip()
 
-        bot_id_path = self._get_bot_id_path()
+        bot_id_path = os.path.join(self._get_data_dir(), BOT_ID_FILENAME)
         try:
             with open(bot_id_path, 'r', encoding='ascii') as f:
                 bot_id = f.read().strip()
@@ -138,22 +129,8 @@ class ErrForward(BotPlugin):
         return bot_id
 
     def _get_default_key_path(self):
-        """Determine a sensible default path for the bot's private key.
-        Prefers Errbot's BOT_DATA_DIR, then ~/.errbot, and falls back to the plugin dir.
-        """
-        bot_id = self._get_bot_id()
-        key_name = f"{bot_id}_key.pem"
-
-        data_dir = getattr(getattr(self, '_bot', None), 'bot_config', None)
-        bot_data_dir = getattr(data_dir, 'BOT_DATA_DIR', None)
-        user_errbot = os.path.expanduser('~/.errbot')
-
-        target_path = os.path.join(os.path.dirname(__file__), key_name)
-        if bot_data_dir and os.path.isdir(bot_data_dir):
-            target_path = os.path.join(bot_data_dir, key_name)
-        elif os.path.isdir(user_errbot):
-            target_path = os.path.join(user_errbot, key_name)
-        return target_path
+        """Return the default path for the bot's private key in BOT_DATA_DIR."""
+        return os.path.join(self._get_data_dir(), f"{self._get_bot_id()}_key.pem")
 
     def _load_private_key(self):
         """Load or generate an Ed25519 private key for this bot.
@@ -554,10 +531,10 @@ class ErrForward(BotPlugin):
         if hasattr(self, 'sc') and self.sc:
             posts = []
             try:
-                lock = getattr(self, '_sc_lock', None)
+                lock = getattr(self, '_social_client_lock', None)
                 if lock is None:
                     lock = threading.RLock()
-                    self._sc_lock = lock
+                    self._social_client_lock = lock
                 with lock:
                     self.sc.setPosts()
                     posts = self.sc.getPosts() or []
@@ -585,7 +562,7 @@ class ErrForward(BotPlugin):
                 sender = self._normalize_sender(msg_e.get('sender') or '')
                 if bot_id and sender == bot_id:
                     try:
-                        self._sc_call('deletePostId', msg[self.id_post])
+                        self._call_social_method('deletePostId', msg[self.id_post])
                         deleted += 1
                     except Exception as e:
                         self.log.error(f"Failed to delete startup post {msg[self.id_post]}: {e}")
@@ -639,7 +616,7 @@ class ErrForward(BotPlugin):
         ]
         for post_body, label in startup_posts:
             try:
-                self._sc_call('publishPost', post_body, '', chan)
+                self._call_social_method('publishPost', post_body, '', chan)
             except Exception as e:
                 self.log.error(f"Failed to publish {label}: {e}")
         return None
@@ -658,7 +635,7 @@ class ErrForward(BotPlugin):
         user_name = None
         user_host = None
 
-        self._sc_lock = threading.RLock()
+        self._social_client_lock = threading.RLock()
         self.channel = channel
         self.sc = sc
         self.id_post = id_post
@@ -716,13 +693,13 @@ class ErrForward(BotPlugin):
                 chan = str(self.config.get('channel', 'general'))
                 self.channel = chan
                 # self['chan'] = chan
-                self._sc_call('setChannel', chan)
+                self._call_social_method('setChannel', chan)
                 self._cleanup_own_startup_posts()
                 self._publish_startup_posts(chan)
 
                 self.start_poller(60, self.manage_posts)
                 self.log.info("ErrForward has been activated")
-                self.log.info(f"chanAct {self._sc_call('getChannel')}")
+                self.log.info(f"chanAct {self._call_social_method('getChannel')}")
         return None
 
     def get_configuration_template(self):
@@ -1165,7 +1142,7 @@ class ErrForward(BotPlugin):
     def broadcast_command(self, msg, cmd):
         self.log.info("Starting Broadcast")
         if hasattr(self, 'sc') and self.sc:
-            chan = self._sc_call('getChannel')
+            chan = self._call_social_method('getChannel')
             try:
                 list_bots = self.getBots() or []
             except Exception as e:
@@ -1212,7 +1189,7 @@ class ErrForward(BotPlugin):
                     )
                     try:
                         msg_j = self._prepare_peer_message(payload)
-                        self._sc_call('publishPost', msg_j, '', chan)
+                        self._call_social_method('publishPost', msg_j, '', chan)
                     except Exception:
                         self._remove_pending_request(payload['req_id'])
                         raise
@@ -1228,7 +1205,7 @@ class ErrForward(BotPlugin):
             chan, msg_e, msg = args
         elif len(args) == 2:
             msg_e, msg = args
-            chan = self._sc_call('getChannel') if hasattr(self, 'sc') and self.sc else None
+            chan = self._call_social_method('getChannel') if hasattr(self, 'sc') and self.sc else None
         else:
             return None
 
@@ -1264,7 +1241,7 @@ class ErrForward(BotPlugin):
             )
             try:
                 if isinstance(msg, dict) and post_id_key in msg:
-                    self._sc_call('deletePostId', msg[post_id_key])
+                    self._call_social_method('deletePostId', msg[post_id_key])
             except Exception as e:
                 self.log.error(f"Failed to delete command post: {e}")
 
@@ -1423,7 +1400,7 @@ class ErrForward(BotPlugin):
                     return None
 
                 try:
-                    publish_chan = chan or self._sc_call('getChannel')
+                    publish_chan = chan or self._call_social_method('getChannel')
                     for chunk in txt_chunks:
                         reply_payload = self._build_message(
                             typ='Rep',
@@ -1437,7 +1414,7 @@ class ErrForward(BotPlugin):
                         if msg_e.get('req_id'):
                             reply_payload['req_id'] = msg_e['req_id']
                         reply_msg = self._sign_envelope(reply_payload)
-                        self._sc_call('publishPost', reply_msg, '', publish_chan)
+                        self._call_social_method('publishPost', reply_msg, '', publish_chan)
                 except Exception as e:
                     self.log.error(f"Error replying to command {cmd_name}: {e}")
             else:
@@ -1459,11 +1436,11 @@ class ErrForward(BotPlugin):
         if msg_e.get('req_id'):
             reply_payload['req_id'] = msg_e['req_id']
         try:
-            self._sc_call(
+            self._call_social_method(
                 'publishPost',
                 self._sign_envelope(reply_payload),
                 '',
-                chan or self._sc_call('getChannel'),
+                chan or self._call_social_method('getChannel'),
             )
         except Exception as e:
             self.log.error(f"Failed to publish command denial: {e}")
@@ -1482,11 +1459,11 @@ class ErrForward(BotPlugin):
         if msg_e.get('req_id'):
             reply_payload['req_id'] = msg_e['req_id']
         try:
-            self._sc_call(
+            self._call_social_method(
                 'publishPost',
                 self._sign_envelope(reply_payload),
                 '',
-                chan or self._sc_call('getChannel'),
+                chan or self._call_social_method('getChannel'),
             )
         except Exception as e:
             self.log.error(f"Failed to publish command error: {e}")
@@ -1539,7 +1516,7 @@ class ErrForward(BotPlugin):
                 )
                 try:
                     if isinstance(msg, dict) and post_id_key in msg:
-                        self._sc_call('deletePostId', msg[post_id_key])
+                        self._call_social_method('deletePostId', msg[post_id_key])
                 except Exception as e:
                     self.log.error(f"Failed to delete reply post: {e}")
 
@@ -1778,7 +1755,7 @@ class ErrForward(BotPlugin):
         post_id_key = getattr(self, 'id_post', 'ts')
         if isinstance(msg, dict) and post_id_key in msg:
             try:
-                self._sc_call('deletePostId', msg[post_id_key])
+                self._call_social_method('deletePostId', msg[post_id_key])
             except Exception as e:
                 self.log.error(f"Failed to delete expired command post: {e}")
 
@@ -1839,10 +1816,10 @@ class ErrForward(BotPlugin):
 
         posts = []
         try:
-            lock = getattr(self, '_sc_lock', None)
+            lock = getattr(self, '_social_client_lock', None)
             if lock is None:
                 lock = threading.RLock()
-                self._sc_lock = lock
+                self._social_client_lock = lock
             with lock:
                 self.sc.setPosts()
                 posts = self.sc.getPosts() or []
@@ -2010,7 +1987,7 @@ class ErrForward(BotPlugin):
                     cmd = args_str
                     new_args = ""
 
-                chan = self._sc_call('getChannel')
+                chan = self._call_social_method('getChannel')
                 if cmd.startswith('*'):
                     new_cmd = cmd[1:]
                     msg = {
@@ -2046,7 +2023,7 @@ class ErrForward(BotPlugin):
                     )
                     try:
                         msg_e = self._prepare_peer_message(payload)
-                        self._sc_call('publishPost', msg_e, '', chan)
+                        self._call_social_method('publishPost', msg_e, '', chan)
                         self.log.info(f"End forward {mess}")
                         result = f"Forwarded '{cmd}' to channel {chan}."
                     except Exception as e:
@@ -2075,10 +2052,10 @@ class ErrForward(BotPlugin):
         if not getattr(self, 'sc', None):
             return []
 
-        lock = getattr(self, '_sc_lock', None)
+        lock = getattr(self, '_social_client_lock', None)
         if lock is None:
             lock = threading.RLock()
-            self._sc_lock = lock
+            self._social_client_lock = lock
         with lock:
             if not getattr(self.sc, 'posts', None):
                 self.sc.setPosts()

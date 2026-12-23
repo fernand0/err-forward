@@ -69,7 +69,7 @@ class TestErrForward(unittest.TestCase):
         self.plugin.sc.publishPost.side_effect = publish
         threads = [
             threading.Thread(
-                target=self.plugin._sc_call,
+                target=self.plugin._call_social_method,
                 args=('publishPost', 'message', '', 'test-channel'),
             )
             for _ in range(2)
@@ -1834,6 +1834,15 @@ class TestErrForward(unittest.TestCase):
         self.assertTrue(default_path.endswith('.pem'))
         key = self.plugin._load_private_key()
         self.assertIsNotNone(key)
+
+    def test_get_data_dir_requires_existing_bot_data_dir(self):
+        delattr(self.bot.bot_config, 'BOT_DATA_DIR')
+        with self.assertRaises(RuntimeError):
+            self.plugin._get_data_dir()
+
+        self.bot.bot_config.BOT_DATA_DIR = os.path.join(self.data_dir.name, 'missing')
+        with self.assertRaises(RuntimeError):
+            self.plugin._get_data_dir()
 
 
 
