@@ -1,1 +1,0 @@
-/home/ftricas/Documents/tex/chatBot/2025-mdpi/Codigo/security_analisis.md
