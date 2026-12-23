@@ -1519,11 +1519,6 @@ class ErrForward(BotPlugin):
                         sender=actual_peer,
                         post_id=msg.get(post_id_key) if isinstance(msg, dict) else None,
                     )
-                    try:
-                        if isinstance(msg, dict) and post_id_key in msg:
-                            self._sc_call('deletePostId', msg[post_id_key])
-                    except Exception as e:
-                        self.log.error(f"Failed to delete rejected reply post: {e}")
                     return None
 
                 raw_args = msg_e.get('args', '')
@@ -1565,11 +1560,6 @@ class ErrForward(BotPlugin):
                 reason='missing_req_id',
                 post_id=msg.get(post_id_key) if isinstance(msg, dict) else None,
             )
-            try:
-                if isinstance(msg, dict) and post_id_key in msg:
-                    self._sc_call('deletePostId', msg[post_id_key])
-            except Exception as e:
-                self.log.error(f"Failed to delete rejected reply post: {e}")
 
         return None
 

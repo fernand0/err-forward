@@ -735,7 +735,7 @@ class TestErrForward(unittest.TestCase):
         )
 
         self.assertEqual(sent_messages, [])
-        self.plugin.sc.deletePostId.assert_called_once_with('reply-without-recipient')
+        self.plugin.sc.deletePostId.assert_not_called()
         self.assertTrue(any(
             'security_event=' in call.args[0]
             and 'reply_rejected' in call.args[0]
@@ -789,6 +789,7 @@ class TestErrForward(unittest.TestCase):
         )
 
         self.assertEqual(sent_messages, [])
+        self.plugin.sc.deletePostId.assert_not_called()
         self.assertTrue(any(
             'unknown_or_unexpected_req_id' in call.args[0]
             for call in self.plugin.log.warning.call_args_list
@@ -812,6 +813,7 @@ class TestErrForward(unittest.TestCase):
         self.plugin.manageReply('test-channel', msg_e, {'ts': '9999.8888'})
 
         self.assertEqual(sent_messages, [])
+        self.plugin.sc.deletePostId.assert_not_called()
         self.assertTrue(any(
             'missing_req_id' in call.args[0]
             for call in self.plugin.log.warning.call_args_list
