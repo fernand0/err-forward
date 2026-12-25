@@ -62,8 +62,7 @@ activated and stores it with permissions restricted to the owner. The default
 filename is `<forward_id>_key.pem`. When no `bot_id` is configured, ErrForward
 generates and persists an opaque forward ID in `errforward_bot_id`, then uses
 that ID for the key filename.
-The default location is Errbot’s `BOT_DATA_DIR`, then `~/.errbot`, and finally
-the plugin directory.
+The default location is Errbot’s `BOT_DATA_DIR`.
 
 To generate a key explicitly, run:
 
@@ -90,7 +89,7 @@ With `security_level: enrollment`, administrators can review discovered keys wit
 the admin-only commands `!peer_candidates` and approve a candidate using
 `!approve_peer <sender> <fingerprint>`. Approved keys are stored in
 `peer_keys.json` (and pending candidates in `peer_key_candidates.json`) inside
-the plugin directory; candidates remain untrusted until approval. A replacement
+Errbot’s `BOT_DATA_DIR`; candidates remain untrusted until approval. A replacement
 key for an existing peer must be approved with
 `!rotate_peer <sender> <fingerprint>`.
 
@@ -132,7 +131,7 @@ If a peer has lost its previous private key (and therefore cannot sign a
 rotation announcement with `prev_sig`), `!rotate_peer` and `!approve_peer` will
 both refuse to replace the existing key. To re-enroll that peer, remove its
 `<sender>` entry from `peer_keys.json` (and any stale entry in
-`peer_key_candidates.json`) in the plugin directory, have the peer publish a
+`peer_key_candidates.json`) in Errbot’s `BOT_DATA_DIR`, have the peer publish a
 new key announcement, and approve it with `!approve_peer <sender> <fingerprint>`
 (or update its public key directly in `peer_keys.json` when running with
 `security_level: strict`).

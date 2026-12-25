@@ -134,11 +134,6 @@ class ErrForward(BotPlugin):
             self.bot_config.BOT_DATA_DIR, 'peer_key_candidates.json'
         )
 
-    @staticmethod
-    def _get_legacy_peer_state_path(filename):
-        """Return the former plugin-directory path for a peer-state file."""
-        return os.path.join(os.path.dirname(__file__), filename)
-
     def _load_private_key(self):
         """Load or generate an Ed25519 private key for this bot.
         Returns the private key object.
@@ -174,8 +169,6 @@ class ErrForward(BotPlugin):
         """
         peer_keys = {}
         peer_keys_path = self._get_peer_keys_path()
-        if not os.path.exists(peer_keys_path):
-            peer_keys_path = self._get_legacy_peer_state_path('peer_keys.json')
         if os.path.exists(peer_keys_path):
             try:
                 with open(peer_keys_path, 'r') as f:
@@ -196,10 +189,6 @@ class ErrForward(BotPlugin):
     def _load_peer_key_candidates(self):
         candidates = {}
         candidates_path = self._get_peer_key_candidates_path()
-        if not os.path.exists(candidates_path):
-            candidates_path = self._get_legacy_peer_state_path(
-                'peer_key_candidates.json'
-            )
         if os.path.exists(candidates_path):
             try:
                 with open(candidates_path, 'r') as f:
