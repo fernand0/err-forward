@@ -5,6 +5,7 @@ import hashlib
 import importlib
 import inspect
 import json
+import math
 
 import os
 import pwd
@@ -42,9 +43,10 @@ MODULE_ID_MAP = {
 # Maximum message length for platforms like Slack
 MAX_MESSAGE_LENGTH = 3800  # Slightly less than 4000 to allow for JSON overhead
 
-# Default replay-protection windows (seconds)
+# Default replay-protection windows and key-request cooldown (seconds)
 DEFAULT_REPLAY_WINDOW_SEC = 300
 DEFAULT_REPLY_REPLAY_WINDOW_SEC = 3600
+DEFAULT_KEY_REQUEST_COOLDOWN_SEC = 300
 SECURITY_LEVELS = {'strict', 'enrollment', 'permissive'}
 BOT_ID_FILENAME = 'errforward_bot_id'
 
@@ -224,9 +226,11 @@ class ErrForward(BotPlugin):
         sender = self._normalize_sender(envelope.get('sender') or '')
         payload = dict(envelope)
         payload.pop('sig', None)
-        # Restore normalized sender and userHost so payload matches what was signed
+        # Restore normalized sender, target and userHost so payload matches what was signed
         if sender:
             payload['sender'] = sender
+        if isinstance(payload.get('target'), str) and payload['target']:
+            payload['target'] = self._normalize_sender(payload['target'])
         if payload.get('userHost'):
             payload['userHost'] = self._normalize_user_host(payload['userHost'])
         return payload, sender
@@ -444,19 +448,19 @@ class ErrForward(BotPlugin):
         return result
 
 
-    def _cleanup_own_startup_posts(self):
-        """Delete previous startup (Msg) and KeyAnnounce posts from this bot."""
+    def _cleanup_own_startup_posts(self, types=('Msg', 'KeyAnnounce'), posts=None):
+        """Delete previous startup posts of the given types from this bot."""
         deleted = 0
         if hasattr(self, 'sc') and self.sc:
-            posts = []
-            try:
-                self.sc.setPosts()
-                posts = self.sc.getPosts() or []
-            except Exception as e:
-                self.log.error(f"Failed to fetch posts for startup cleanup: {e}")
-                posts = []
+            if posts is None:
+                try:
+                    self.sc.setPosts()
+                    posts = self.sc.getPosts() or []
+                except Exception as e:
+                    self.log.error(f"Failed to fetch posts for startup cleanup: {e}")
+                    posts = []
 
-            bot_id = self._get_bot_id()
+            bot_id = self._normalize_sender(self._get_bot_id() or '')
             for msg in posts:
                 if not isinstance(msg, dict) or self.id_post not in msg:
                     continue
@@ -470,14 +474,15 @@ class ErrForward(BotPlugin):
                     continue
 
                 msg_type = msg_e.get('typ') or msg_e.get('type')
-                if msg_type not in ('Msg', 'KeyAnnounce'):
+                if msg_type not in types:
                     continue
 
                 sender = self._normalize_sender(msg_e.get('sender') or '')
                 user_host = self._normalize_user_host(msg_e['userHost']) if msg_e.get('userHost') else ''
                 is_own_sender = bool(bot_id and sender == bot_id)
                 is_own_identity = bool(
-                    self.user_name
+                    not sender
+                    and self.user_name
                     and self.user_host
                     and msg_e.get('userName') == self.user_name
                     and user_host == self.user_host
@@ -494,25 +499,12 @@ class ErrForward(BotPlugin):
                 self.log.info(f"Cleaned up {deleted} previous startup post(s)")
         return deleted
 
-    def _publish_startup_posts(self, chan):
-        """Publish signed activation (Hello!) and KeyAnnounce posts to the channel."""
-        bot_prefix = getattr(self._bot.bot_config, 'BOT_PREFIX', '!')
-        bot_identifier = self._get_bot_id()
-        ip_info = (
-            f" IP: {self.get_my_ip()}."
-            if self.config.get('announce_ip', False)
-            else ""
-        )
+    def _build_key_announce(self):
+        """Build a signed KeyAnnounce JSON envelope, including prev_sig when rotating."""
         private_key = self._load_private_key()
-
-        hello_payload = self._build_message(
-            typ='Msg',
-            args=f"Bot '{bot_identifier}' online.{ip_info} Commands [{bot_prefix}].",
-        )
-
         pub_bytes = private_key.public_key().public_bytes(
             encoding=serialization.Encoding.Raw,
-            format=serialization.PublicFormat.Raw
+            format=serialization.PublicFormat.Raw,
         )
         key_payload = self._build_message(typ='KeyAnnounce')
         key_payload['pubkey'] = base64.b64encode(pub_bytes).decode('utf-8')
@@ -526,22 +518,124 @@ class ErrForward(BotPlugin):
                 dict(key_announce_payload),
                 previous_private_key,
             )
-            current_private_key = self._load_private_key()
             key_announce_payload['sig'] = self._sign_payload_with_key(
                 dict(key_announce_payload),
-                current_private_key,
+                private_key,
             )
             key_announce = json.dumps(key_announce_payload)
+        return key_announce
 
-        startup_posts = [
-            (self._sign_envelope(hello_payload), "activation message"),
-            (key_announce, "key announcement"),
-        ]
-        for post_body, label in startup_posts:
+    def _resolve_channel(self, chan=None):
+        """Safely resolve the target channel without letting getChannel() raise."""
+        def _valid_channel(value):
+            if isinstance(value, bool) or value is None:
+                return None
+            if isinstance(value, str):
+                return value if value.strip() else None
+            return str(value) if value else None
+
+        resolved = _valid_channel(chan)
+        if resolved:
+            return resolved
+
+        if hasattr(self, 'sc') and self.sc:
             try:
-                self.sc.publishPost(post_body, '', chan)
+                resolved = _valid_channel(self.sc.getChannel())
+                if resolved:
+                    return resolved
             except Exception as e:
-                self.log.error(f"Failed to publish {label}: {e}")
+                self.log.error(f"Failed to resolve channel from client: {e}")
+
+        resolved = _valid_channel(self.channel)
+        if resolved:
+            return resolved
+
+        if isinstance(self.config, Mapping):
+            resolved = _valid_channel(self.config.get('channel'))
+            if resolved:
+                return resolved
+
+        return None
+
+    @staticmethod
+    def _is_publish_failure(result):
+        """Return True when a socialModules publishPost() result indicates failure."""
+        if result is False:
+            return True
+        if isinstance(result, Mapping):
+            if result.get('success') is False or result.get('ok') is False:
+                return True
+        if isinstance(result, str) and result.strip().lower().startswith('fail'):
+            return True
+        return False
+
+    def _publish_key_announce(self, chan=None, cleanup_posts=None, cleanup_existing=False):
+        """Publish this bot's signed KeyAnnounce message to the channel."""
+        if not hasattr(self, 'sc') or not self.sc:
+            return False
+        target_chan = self._resolve_channel(chan)
+        if not target_chan:
+            self.log.error("Failed to publish key announcement: unable to resolve channel")
+            return False
+        try:
+            key_announce = self._build_key_announce()
+        except Exception as e:
+            self.log.error(f"Failed to build key announcement: {e}")
+            return False
+
+        prior_posts = None
+        if cleanup_posts is not None:
+            prior_posts = list(cleanup_posts)
+        elif cleanup_existing:
+            try:
+                self.sc.setPosts()
+                prior_posts = list(self.sc.getPosts() or [])
+            except Exception as e:
+                self.log.error(
+                    f"Failed to fetch posts for key announcement cleanup: {e}"
+                )
+                prior_posts = []
+
+        try:
+            publish_result = self.sc.publishPost(key_announce, '', target_chan)
+        except Exception as e:
+            self.log.error(f"Failed to publish key announcement: {e}")
+            return False
+
+        if self._is_publish_failure(publish_result):
+            self.log.error(f"Failed to publish key announcement: {publish_result}")
+            return False
+
+        if prior_posts:
+            try:
+                self._cleanup_own_startup_posts(
+                    types=('KeyAnnounce',),
+                    posts=prior_posts,
+                )
+            except Exception as e:
+                self.log.error(f"Failed to clean up previous key announcements: {e}")
+
+        return True
+
+    def _publish_startup_posts(self, chan):
+        """Publish signed activation (Hello!) and KeyAnnounce posts to the channel."""
+        bot_prefix = getattr(self._bot.bot_config, 'BOT_PREFIX', '!')
+        bot_identifier = self._get_bot_id()
+        ip_info = (
+            f" IP: {self.get_my_ip()}."
+            if self.config.get('announce_ip', False)
+            else ""
+        )
+
+        hello_payload = self._build_message(
+            typ='Msg',
+            args=f"Bot '{bot_identifier}' online.{ip_info} Commands [{bot_prefix}].",
+        )
+        try:
+            self.sc.publishPost(self._sign_envelope(hello_payload), '', chan)
+        except Exception as e:
+            self.log.error(f"Failed to publish activation message: {e}")
+        self._publish_key_announce(chan)
         return None
 
     def activate(self):
@@ -609,6 +703,7 @@ class ErrForward(BotPlugin):
             'announce_ip': False,
             'replay_window_sec': DEFAULT_REPLAY_WINDOW_SEC,
             'reply_replay_window_sec': DEFAULT_REPLY_REPLAY_WINDOW_SEC,
+            'key_request_cooldown_sec': DEFAULT_KEY_REQUEST_COOLDOWN_SEC,
         }
 
     def _merge_configuration(self, configuration):
@@ -683,7 +778,7 @@ class ErrForward(BotPlugin):
         if 'announce_ip' in merged and not isinstance(merged['announce_ip'], bool):
             raise ValidationException("'announce_ip' must be a boolean.")
 
-        for window_key in ('replay_window_sec', 'reply_replay_window_sec'):
+        for window_key in ('replay_window_sec', 'reply_replay_window_sec', 'key_request_cooldown_sec'):
             if window_key in merged:
                 window_val = merged[window_key]
                 if (
@@ -929,6 +1024,40 @@ class ErrForward(BotPlugin):
         )
         yield f"Rotated peer key for {sender}."
 
+    @botcmd(name='request_key', admin_only=True)
+    def request_key(self, mess, args):
+        """Request a peer's public key (or broadcast) in the common channel."""
+        if not hasattr(self, 'sc') or not self.sc:
+            yield "ErrForward is not configured. Please configure the plugin first."
+            return
+
+        parts = args if isinstance(args, (list, tuple)) else str(args or '').split()
+        if len(parts) > 1:
+            yield "Usage: !request_key [bot_id]"
+            return
+
+        target = self._normalize_sender(str(parts[0]).strip()) if parts else ''
+        own_bot_id = self._normalize_sender(self._get_bot_id() or '')
+        if target and own_bot_id and target == own_bot_id:
+            yield "Refusing to request our own public key."
+            return
+
+        chan = self._resolve_channel()
+        if not chan:
+            yield "Failed to publish key request: unable to resolve channel."
+            return
+        sent = self._publish_key_request(
+            target=target or None,
+            chan=chan,
+            enforce_cooldown=False,
+        )
+        if not sent:
+            yield "Failed to publish key request."
+        elif target:
+            yield f"Requested public key for '{target}' on channel {chan}."
+        else:
+            yield f"Broadcasted public key request on channel {chan}."
+
     def _split_message(self, text, limit=MAX_MESSAGE_LENGTH):
         """
         Splits a message into chunks within the limit,
@@ -1078,7 +1207,7 @@ class ErrForward(BotPlugin):
             chan, msg_e, msg = args
         elif len(args) == 2:
             msg_e, msg = args
-            chan = self.sc.getChannel() if hasattr(self, 'sc') and self.sc else None
+            chan = self._resolve_channel()
         else:
             return None
 
@@ -1260,7 +1389,12 @@ class ErrForward(BotPlugin):
 
                     # Split long replies into chunks
                     txt_chunks = self._split_message(txt_r)
-                    publish_chan = chan or self.sc.getChannel()
+                    publish_chan = self._resolve_channel(chan)
+                    if not publish_chan:
+                        self.log.error(
+                            f"Failed to reply to command {cmd_name}: unable to resolve channel"
+                        )
+                        return None
                     for chunk in txt_chunks:
                         reply_payload = self._build_message(
                             typ='Rep',
@@ -1296,10 +1430,14 @@ class ErrForward(BotPlugin):
         if msg_e.get('req_id'):
             reply_payload['req_id'] = msg_e['req_id']
         try:
+            target_chan = self._resolve_channel(chan)
+            if not target_chan:
+                self.log.error("Failed to publish command denial: unable to resolve channel")
+                return
             self.sc.publishPost(
                 self._sign_envelope(reply_payload),
                 '',
-                chan or self.sc.getChannel(),
+                target_chan,
             )
         except Exception as e:
             self.log.error(f"Failed to publish command denial: {e}")
@@ -1309,7 +1447,7 @@ class ErrForward(BotPlugin):
             chan, msg_e, msg = args
         elif len(args) == 2:
             msg_e, msg = args
-            chan = self.sc.getChannel() if hasattr(self, 'sc') and self.sc else None
+            chan = self._resolve_channel()
         else:
             return None
 
@@ -1414,6 +1552,248 @@ class ErrForward(BotPlugin):
     def _log_security_event(self, event, **fields):
         record = {'event': event, **fields}
         self.log.warning(f"security_event={json.dumps(record, sort_keys=True)}")
+
+    def _get_key_request_cooldown(self):
+        """Return the cooldown window in seconds for KeyRequest throttling."""
+        configured = self.config.get('key_request_cooldown_sec') if self.config else None
+        if (
+            isinstance(configured, (int, float))
+            and not isinstance(configured, bool)
+            and configured > 0
+        ):
+            return float(configured)
+        return float(DEFAULT_KEY_REQUEST_COOLDOWN_SEC)
+
+    def _is_key_request_payload(self, raw_or_payload):
+        """Return True if raw JSON text or a parsed dict represents a KeyRequest."""
+        envelope = None
+        if isinstance(raw_or_payload, dict):
+            envelope = raw_or_payload
+        elif isinstance(raw_or_payload, str):
+            try:
+                parsed = json.loads(raw_or_payload)
+                if isinstance(parsed, dict):
+                    envelope = parsed
+            except (json.JSONDecodeError, TypeError, ValueError):
+                return False
+        return bool(isinstance(envelope, dict) and envelope.get('typ') == 'KeyRequest')
+
+    def _is_fresh_timestamp(self, ts, msg_type, now=None):
+        """Validate that an envelope timestamp is finite and within its replay window."""
+        if (
+            not isinstance(ts, (int, float))
+            or isinstance(ts, bool)
+            or not math.isfinite(ts)
+        ):
+            return False, 'invalid_timestamp'
+        current = time.time() if now is None else now
+        window = self._get_replay_window(msg_type)
+        if abs(current - ts) > window:
+            return False, 'stale_timestamp'
+        return True, None
+
+    def _publish_key_request(self, target=None, chan=None, enforce_cooldown=True):
+        """Publish a KeyRequest (targeted or broadcast) subject to per-target cooldown."""
+        if not hasattr(self, 'sc') or not self.sc:
+            return False
+
+        target_id = (
+            self._normalize_sender(str(target).strip())
+            if isinstance(target, str) and target.strip()
+            else ''
+        )
+        own_bot_id = self._normalize_sender(self._get_bot_id() or '')
+        if target_id and own_bot_id and target_id == own_bot_id:
+            return False
+
+        now = time.time()
+        cooldown = self._get_key_request_cooldown()
+        cooldowns = getattr(self, '_last_key_request_ts', None)
+        if not isinstance(cooldowns, dict):
+            cooldowns = {}
+            self._last_key_request_ts = cooldowns
+
+        expired_targets = [
+            key for key, ts in cooldowns.items()
+            if not isinstance(ts, (int, float)) or (now - ts) >= cooldown or now < ts
+        ]
+        for key in expired_targets:
+            cooldowns.pop(key, None)
+
+        target_key = target_id or '*'
+        if enforce_cooldown:
+            last_ts = cooldowns.get(target_key)
+            if isinstance(last_ts, (int, float)) and 0 <= (now - last_ts) < cooldown:
+                self.log.debug(
+                    f"Skipping KeyRequest for '{target_key}' due to cooldown"
+                )
+                return False
+
+        target_chan = self._resolve_channel(chan)
+        if not target_chan:
+            self.log.error(
+                f"Failed to publish key request for '{target_key}': unable to resolve channel"
+            )
+            return False
+
+        try:
+            payload = self._build_message(typ='KeyRequest')
+            payload.update({
+                'ver': 1,
+                'ts': int(now),
+                'nonce': uuid.uuid4().hex,
+                'sender': own_bot_id,
+            })
+            if target_id:
+                payload['target'] = target_id
+            post_body = self._prepare_peer_message(payload)
+            publish_result = self.sc.publishPost(post_body, '', target_chan)
+        except Exception as e:
+            self.log.error(f"Failed to publish key request for '{target_key}': {e}")
+            return False
+
+        if self._is_publish_failure(publish_result):
+            self.log.error(
+                f"Failed to publish key request for '{target_key}': {publish_result}"
+            )
+            return False
+
+        cooldowns[target_key] = now
+        self.log.info(
+            f"Published KeyRequest for '{target_key}' on channel {target_chan}"
+        )
+        return True
+
+    def _maybe_request_peer_key(self, payload):
+        """Request a peer's public key when a fresh unverifiable signed message arrives."""
+        if not isinstance(payload, dict):
+            return False
+        msg_type = payload.get('typ') or payload.get('type')
+        if msg_type in ('KeyAnnounce', 'KeyRequest'):
+            return False
+        raw_sender = payload.get('sender')
+        if not isinstance(raw_sender, str):
+            return False
+        sender = self._normalize_sender(raw_sender).strip()
+        own_bot_id = self._normalize_sender(self._get_bot_id() or '')
+        if not sender or (own_bot_id and sender == own_bot_id):
+            return False
+        ts_ok, ts_reason = self._is_fresh_timestamp(payload.get('ts'), msg_type)
+        if not ts_ok:
+            self.log.debug(
+                f"Skipping KeyRequest for '{sender}' due to {ts_reason} on "
+                f"{msg_type or 'unknown'} message"
+            )
+            return False
+        return self._publish_key_request(target=sender)
+
+    def _handle_key_request(self, raw_or_payload, msg=None, posts=None):
+        """Handle a KeyRequest addressed to this bot or broadcast to the channel."""
+        envelope = None
+        if isinstance(raw_or_payload, dict):
+            envelope = raw_or_payload
+        elif isinstance(raw_or_payload, str):
+            try:
+                parsed = json.loads(raw_or_payload)
+                if isinstance(parsed, dict):
+                    envelope = parsed
+            except (json.JSONDecodeError, TypeError, ValueError):
+                return False
+        if not isinstance(envelope, dict) or envelope.get('typ') != 'KeyRequest':
+            return False
+
+        raw_sender = envelope.get('sender')
+        if not isinstance(raw_sender, str):
+            self._log_security_event('key_request_rejected', reason='missing_sender')
+            return False
+        sender = self._normalize_sender(raw_sender).strip()
+        if not sender:
+            self._log_security_event('key_request_rejected', reason='missing_sender')
+            return False
+
+        own_bot_id = self._normalize_sender(self._get_bot_id() or '')
+        if own_bot_id and sender == own_bot_id:
+            self.log.debug("Ignoring our own KeyRequest")
+            return False
+
+        raw_target = envelope.get('target')
+        if raw_target is not None:
+            if not isinstance(raw_target, str):
+                self._log_security_event(
+                    'key_request_rejected',
+                    sender=sender,
+                    reason='invalid_target',
+                )
+                return False
+            target = self._normalize_sender(raw_target).strip()
+        else:
+            target = ''
+
+        if target and own_bot_id and target != own_bot_id:
+            self.log.debug(f"Ignoring KeyRequest targeted at '{target}'")
+            return False
+
+        now = time.time()
+        window = self._get_replay_window('KeyRequest')
+        ts = envelope.get('ts')
+        ts_ok, ts_reason = self._is_fresh_timestamp(ts, 'KeyRequest', now=now)
+        if not ts_ok:
+            self._log_security_event(
+                'key_request_rejected',
+                sender=sender,
+                reason=ts_reason,
+            )
+            return False
+
+        nonce = envelope.get('nonce')
+        if isinstance(nonce, str) and nonce.strip():
+            dedup_key = f"{sender}:{nonce.strip()}"
+        elif isinstance(msg, dict) and self.id_post in msg and msg[self.id_post] is not None:
+            dedup_key = f"post:{msg[self.id_post]}"
+        else:
+            dedup_key = None
+
+        seen = self._load_replay_map('_seen_key_requests', 'seen_key_requests', now)
+        if dedup_key and dedup_key in seen:
+            self.log.debug(f"Ignoring already-processed KeyRequest from '{sender}'")
+            return False
+
+        cooldown = self._get_key_request_cooldown()
+        dedup_exp = max(now + max(cooldown, window), ts + window + 1)
+        last_ts = getattr(self, '_last_key_announce_ts', None)
+        if isinstance(last_ts, (int, float)) and 0 <= (now - last_ts) < cooldown:
+            self.log.debug(
+                f"Throttling KeyAnnounce response to KeyRequest from '{sender}'"
+            )
+            if dedup_key:
+                seen[dedup_key] = dedup_exp
+                self._save_replay_map('_seen_key_requests', 'seen_key_requests', seen)
+            return False
+
+        if not hasattr(self, 'sc') or not self.sc:
+            return False
+        chan = self._resolve_channel()
+        if not chan:
+            self.log.error(
+                f"Failed to respond to KeyRequest from '{sender}': unable to resolve channel"
+            )
+            return False
+        published = self._publish_key_announce(
+            chan=chan,
+            cleanup_posts=posts,
+            cleanup_existing=True,
+        )
+        if not published:
+            return False
+
+        self._last_key_announce_ts = now
+        if dedup_key:
+            seen[dedup_key] = dedup_exp
+            self._save_replay_map('_seen_key_requests', 'seen_key_requests', seen)
+        self.log.info(
+            f"Published KeyAnnounce in response to KeyRequest from '{sender}'"
+        )
+        return True
 
     def _get_replay_window(self, msg_type):
         """Return the freshness window in seconds for the given message type."""
@@ -1629,11 +2009,30 @@ class ErrForward(BotPlugin):
                                 reason='key_change_requires_approval',
                             )
                     continue  # Key announcement handled
+                if payload.get('typ') == 'KeyRequest':
+                    try:
+                        self._handle_key_request(payload, msg, posts=posts)
+                    except Exception as e:
+                        self.log.exception(f"Error handling KeyRequest post: {e}")
+                    continue
                 msg_e = payload
             else:
-                self._capture_key_announce_candidate(raw_text)
-                if is_signed:
+                try:
+                    self._capture_key_announce_candidate(raw_text)
+                except Exception as e:
+                    self.log.exception(f"Error capturing KeyAnnounce candidate: {e}")
+                key_request_input = payload if payload is not None else raw_text
+                if self._is_key_request_payload(key_request_input):
+                    try:
+                        self._handle_key_request(key_request_input, msg, posts=posts)
+                    except Exception as e:
+                        self.log.exception(f"Error handling KeyRequest post: {e}")
+                elif is_signed:
                     self.log.warning("Dropping unverifiable signed message")
+                    try:
+                        self._maybe_request_peer_key(payload)
+                    except Exception as e:
+                        self.log.exception(f"Error requesting peer key: {e}")
                 else:
                     self.log.warning("Dropping unsigned message")
                 continue
